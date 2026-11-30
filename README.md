@@ -7,6 +7,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.7%2B-blue.svg)](https://www.python.org/)
+[![Agent Eval Engine MCP server](https://mcprush.com/badge/agent-eval-engine-mcp/card.svg)](https://mcprush.com/to/agent-eval-engine-mcp?ref=badge)
 
 ## 诚实定位
 
@@ -70,6 +71,8 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 ```
 
 引擎本体仍是零依赖纯标准库，只有服务壳依赖 `mcp` 包（`pip install "mcp>=1.0,<2"`）。
+
+第三方评级：本服务在 [mcprush](https://mcprush.com/tanbopiao/agent-eval-engine-mcp) 获独立 **A 级**评级（2026-11-30）。
 
 ## 道统映射表（命名即架构）
 
