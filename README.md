@@ -2,6 +2,8 @@
 
 # 评测引擎 · Verifiable Eval Engine（骨架版）
 
+[![MCP server](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine)
+
 > 给智能体评测装上「可验证」底座的单文件引擎：**确定性判分优先、哈希链台账、判分与被测分离**。
 > 纯 Python 标准库，零第三方依赖，单文件即用。
 
