@@ -170,3 +170,38 @@ class 台账防篡改回归(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class 封印复核与作答不可变回归(unittest.TestCase):
+    """2026-12-02 增量：判分前封印复核＋作答拒绝静默覆盖。"""
+
+    def test_封印后改判据判分现形(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        eng.questions["Q1"]["判据"]["value"] = "b"  # 模拟封印后私改
+        with self.assertRaises(_core.封印失合):
+            eng.判分("Q1")
+
+    def test_封印后改题面判分现形(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        eng.questions["Q1"]["题面"] = "改过的题面"
+        with self.assertRaises(_core.封印失合):
+            eng.判分("Q1")
+
+    def test_未改封印正常判分(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+
+    def test_作答重复提交拒绝覆盖(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        with self.assertRaises(ValueError):
+            eng.提交作答("Q1", "b")
+        # 原作答与判分结论保持一致，未被覆盖
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")

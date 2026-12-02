@@ -57,6 +57,10 @@ class 题项不存在(Exception):
     """引用未出题的题号。"""
 
 
+class 封印失合(Exception):
+    """题面或判据与出题封印哈希不符——封印后被改动，判分拒绝执行。"""
+
+
 class 评测引擎:
     def __init__(self, judge_name, judge_version, judge_note=""):
         if not judge_name or not judge_version:
@@ -142,6 +146,11 @@ class 评测引擎:
     def 提交作答(self, 题号, 答案, 元数据=None):
         if 题号 not in self.questions:
             raise 题项不存在("题号 %s 未出题" % 题号)
+        if 题号 in self.answers:
+            raise ValueError(
+                "题号 %s 已有作答，拒绝静默覆盖（作答一经提交不可改；重评须新开评测实例，"
+                "否则报告结论与台账答案哈希错位）" % 题号
+            )
         record = {
             "答案": 答案,
             "答案哈希": _sha(_canonical(答案)),
@@ -240,7 +249,14 @@ class 评测引擎:
             raise 题项不存在("题号 %s 未出题" % 题号)
         if 题号 not in self.answers:
             raise ValueError("题号 %s 尚无作答" % 题号)
-        判据 = self.questions[题号]["判据"]
+        # 封印复核：判分前重算题面与判据哈希，与出题封印比对，封印后被改动当场现形
+        item = self.questions[题号]
+        if _sha(_canonical(item["题面"])) != item["封印"]["题面哈希"] or \
+                _sha(_canonical(item["判据"])) != item["封印"]["判据哈希"]:
+            raise 封印失合(
+                "题号 %s 题面或判据与出题封印哈希不符，判分拒绝执行（封印后遭改动）" % 题号
+            )
+        判据 = item["判据"]
         答案 = self.answers[题号]["答案"]
 
         result = None
@@ -364,6 +380,31 @@ def selftest():
     except 参赛未登记:
         unreg_ok = True
     check("未登记被测拒判", unreg_ok)
+
+    # 5b 封印复核：封印后私改题面/判据，判分当场现形
+    seal_ok = False
+    try:
+        engt = 评测引擎("judge-t", "v1")
+        engt.登记被测对象("subj-t")
+        engt.出题("F1", "题面", {"type": "exact", "value": "a"})
+        engt.提交作答("F1", "a")
+        engt.questions["F1"]["判据"]["value"] = "b"  # 封印后私改判据
+        engt.判分("F1")
+    except 封印失合:
+        seal_ok = True
+    check("封印后改判据判分现形", seal_ok)
+
+    # 5c 作答不可静默覆盖
+    overwrite_ok = False
+    try:
+        engo = 评测引擎("judge-o", "v1")
+        engo.登记被测对象("subj-o")
+        engo.出题("G1", "题面", {"type": "exact", "value": "a"})
+        engo.提交作答("G1", "a")
+        engo.提交作答("G1", "b")
+    except ValueError:
+        overwrite_ok = True
+    check("作答重复提交拒绝覆盖", overwrite_ok)
 
     # 6 台账：验链通过 + 篡改现形
     check("台账验链通过", eng.verify_ledger())
