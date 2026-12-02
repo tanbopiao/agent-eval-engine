@@ -16,6 +16,8 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 
 | 2026-12-03 | 语义裁判执行异常/畸形返回入链响亮失败（semantic_judge_error / semantic_cross_error），与确定性路径防御对齐；分离纪律违规保持直通 | 27 例全绿（自测 39/39） |
 
+| 2026-12-03 | 不可变边界补全：作答须归属在册身份（未登记受答即拒）、已落判拒绝重判覆盖（SCORE_OVERWRITE_REJECTED）、语义裁判挂载即定人（重挂/同源交叉/同源挂载拒绝，SEMANTIC_JUDGE_REJECTED） | 33 例全绿（自测 48/48） |
+
 ## 回归铁律
 
 1. **篡改现形回归**：`test_篡改现形` 永不删除——台账验链是本引擎的存在理由；

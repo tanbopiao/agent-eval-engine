@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -75,6 +75,7 @@ class 评测引擎:
             "note": judge_note,
         }
         self.subject = None          # 被测对象标识
+        self.semantic_judge = None   # 语义判分器（挂载后为配置字典）
         self.questions = {}          # 题号 -> 题项
         self.answers = {}            # 题号 -> 作答
         self.results = {}            # 题号 -> 判分结果
@@ -190,6 +191,14 @@ class 评测引擎:
         if 题号 not in self.questions:
             self._append("ANSWER_REJECTED", {"题号": 题号, "reason": "not_sealed"})
             raise 题项不存在("题号 %s 未出题" % 题号)
+        if self.subject is None:
+            # v0.2.5：作答必须归属已登记的被测对象——允许先作答后登记的话，
+            # 归属可事后嫁接给任意身份（作答时间与身份绑定脱钩，登记即认领全部在途作答）
+            self._append("ANSWER_REJECTED", {
+                "题号": 题号, "reason": "subject_not_registered"})
+            raise 参赛未登记(
+                "被测对象未登记，拒绝受答（作答须归属在册身份：先登记后作答）"
+            )
         if 题号 in self.answers:
             self._append("ANSWER_REJECTED", {"题号": 题号, "reason": "overwrite_attempt"})
             raise ValueError(
@@ -237,6 +246,32 @@ class 评测引擎:
         """
         if not callable(judge_callable):
             raise ValueError("语义判分器必须是可调用对象")
+        # v0.2.5：挂载即定人——拒绝静默重挂换裁判（中途换裁判会让先前落判与
+        # 后续落判不可比，宽松裁判替换严格裁判即变相改分）；交叉裁判与主裁
+        # 同源时双模校验失去独立性，一并拒绝。
+        if self.semantic_judge is not None:
+            self._append("SEMANTIC_JUDGE_REJECTED", {
+                "reason": "remount_attempt",
+                "mounted": self.semantic_judge["judge_id"], "attempted": judge_id})
+            raise ValueError(
+                "语义判分器已挂载（%s），拒绝静默重挂换裁判（换裁判须新开评测实例）"
+                % self.semantic_judge["judge_id"]
+            )
+        if self.subject is not None and judge_id == self.subject:
+            self._append("SEMANTIC_JUDGE_REJECTED", {
+                "reason": "separation_violation", "judge_id": judge_id})
+            raise 判分分离违规("语义裁判（%s）与被测对象同源，拒绝挂载" % judge_id)
+        if cross_check is not None:
+            if not isinstance(cross_check, dict) or \
+                    not callable(cross_check.get("callable")) or \
+                    not cross_check.get("judge_id"):
+                raise ValueError("cross_check 须为含 callable 与 judge_id 的对象")
+            if cross_check["judge_id"] == judge_id:
+                self._append("SEMANTIC_JUDGE_REJECTED", {
+                    "reason": "cross_same_as_primary", "judge_id": judge_id})
+                raise ValueError(
+                    "交叉裁判与主裁判同源（%s），双模校验失去独立性，拒绝挂载" % judge_id
+                )
         self.semantic_judge = {
             "callable": judge_callable,
             "judge_id": judge_id,
@@ -320,6 +355,17 @@ class 评测引擎:
         if 题号 not in self.answers:
             self._append("GRADING_REJECTED", {"题号": 题号, "reason": "no_answer"})
             raise ValueError("题号 %s 尚无作答" % 题号)
+        if 题号 in self.results:
+            # v0.2.5：已落判题项拒绝重判覆盖——语义裁判（真模型）非确定时，
+            # 反复重判可重试直到 PASS，先前落判被静默覆盖（与作答不可覆盖同一纪律）；
+            # 判分执行失败未落判的题项仍可修复后重判（见 0.2.4 语义裁判错误路径）
+            self._append("SCORE_OVERWRITE_REJECTED", {
+                "题号": 题号, "existing_verdict": self.results[题号]["verdict"]})
+            raise ValueError(
+                "题号 %s 已落判（%s），拒绝重判覆盖（判分与作答同一不可变纪律；"
+                "对结果有异议须新开评测实例复评）"
+                % (题号, self.results[题号]["verdict"])
+            )
         # 封印复核：判分前重算题面与判据哈希，与出题封印比对，封印后被改动当场现形
         item = self.questions[题号]
         try:
@@ -676,6 +722,64 @@ def selftest():
               and e["payload"].get("reason") == "semantic_cross_error"
               and "ConnectionError" in e["payload"]["detail"]
               for e in eng9.ledger))
+
+    # 13 v0.2.5：作答归属绑定＋落判不可重判＋裁判挂载即定人
+    engA = 评测引擎("judge-na", "v1")
+    engA.出题("NA1", "题面", {"type": "exact", "value": "a"})
+    na_ok = False
+    try:
+        engA.提交作答("NA1", "a")  # 未登记被测对象
+    except 参赛未登记:
+        na_ok = True
+    check("未登记拒绝受答（归属防嫁接）", na_ok)
+    check("未登记受答拒绝入链", any(
+        e["kind"] == "ANSWER_REJECTED"
+        and e["payload"].get("reason") == "subject_not_registered"
+        for e in engA.ledger))
+    engA.登记被测对象("subj-na")
+    engA.提交作答("NA1", "a")
+    check("登记后受答判分正常", engA.判分("NA1")["verdict"] == "PASS")
+    re_ok = False
+    try:
+        engA.判分("NA1")  # 已落判，拒绝重判
+    except ValueError:
+        re_ok = True
+    check("已落判拒绝重判覆盖", re_ok)
+    check("重判拒绝事件入链",
+          any(e["kind"] == "SCORE_OVERWRITE_REJECTED" for e in engA.ledger))
+
+    engB = 评测引擎("judge-nb", "v1")
+    engB.登记被测对象("subj-nb")
+    engB.出题("NB1", "开放题", {"type": "semantic"})
+    engB.提交作答("NB1", "答")
+    engB.挂载语义判分器(
+        lambda t, a, c: {"verdict": "FAIL", "rationale": "严格裁判"},
+        "strict-judge", "v1")
+    remount_ok = False
+    try:
+        engB.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS", "rationale": "宽松裁判"},
+            "lenient-judge", "v1")
+    except ValueError:
+        remount_ok = True
+    check("语义裁判拒绝静默重挂", remount_ok)
+    check("重挂拒绝后原裁判不变且入链",
+          engB.semantic_judge["judge_id"] == "strict-judge"
+          and any(e["kind"] == "SEMANTIC_JUDGE_REJECTED"
+                  and e["payload"].get("reason") == "remount_attempt"
+                  for e in engB.ledger))
+    cross_same_ok = False
+    try:
+        engC = 评测引擎("judge-nc", "v1")
+        engC.登记被测对象("subj-nc")
+        _same = lambda t, a, c: {"verdict": "PASS", "rationale": "x"}
+        engC.挂载语义判分器(
+            _same, "judge-x", "v1",
+            cross_check={"callable": _same, "judge_id": "judge-x", "version": "v1"})
+    except ValueError:
+        cross_same_ok = True
+    check("交叉裁判与主裁同源拒绝挂载", cross_same_ok)
+    check("新防线留痕后验链仍通过", engA.verify_ledger() and engB.verify_ledger())
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:

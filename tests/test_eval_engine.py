@@ -86,7 +86,10 @@ class 分离纪律回归(unittest.TestCase):
     def test_未登记被测拒判(self):
         eng = 评测引擎("judge", "v1")  # 未登记被测
         eng.出题("E1", "题", {"type": "exact", "value": "x"})
-        eng.提交作答("E1", "x")
+        # v0.2.5：作答须归属在册身份——未登记在受答口即拒绝（fail-early），
+        # 判分入口的未登记防线保持为纵深防御
+        with self.assertRaises(参赛未登记):
+            eng.提交作答("E1", "x")
         with self.assertRaises(参赛未登记):
             eng.判分("E1")
 
@@ -100,13 +103,21 @@ class 分离纪律回归(unittest.TestCase):
 
     def test_语义裁判同源拒判(self):
         eng = _make_engine(judge="judge-main", subject="spy-subject")
-        eng.挂载语义判分器(
+        # v0.2.5：被测已登记时，同源裁判在挂载口即拒绝（fail-early）
+        with self.assertRaises(判分分离违规):
+            eng.挂载语义判分器(
+                lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
+                "spy-subject", "v1")
+        # 挂载先于登记时，判分入口防线保持
+        eng2 = 评测引擎("judge-main", "v1")
+        eng2.挂载语义判分器(
             lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
             "spy-subject", "v1")
-        eng.出题("S1", "开放题", {"type": "semantic"})
-        eng.提交作答("S1", "作答")
+        eng2.登记被测对象("spy-subject")
+        eng2.出题("S1", "开放题", {"type": "semantic"})
+        eng2.提交作答("S1", "作答")
         with self.assertRaises(判分分离违规):
-            eng.判分("S1")
+            eng2.判分("S1")
 
 
 class 语义挂起回归(unittest.TestCase):
@@ -284,3 +295,99 @@ class 登记与拒绝留痕回归(unittest.TestCase):
         rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
         self.assertEqual(rej["payload"]["reason"], "seal_check_error")
         self.assertTrue(eng.verify_ledger())
+
+
+class 归属与落判不可变回归(unittest.TestCase):
+    """v0.2.5：作答归属绑定、落判不可重判、裁判挂载即定人。"""
+
+    def test_未登记拒绝受答(self):
+        """作答先于登记会被嫁接给事后任选身份——未登记一律拒收。"""
+        eng = 评测引擎("judge-a", "v1")
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        with self.assertRaises(参赛未登记):
+            eng.提交作答("Q1", "a")
+        rej = [e for e in eng.ledger if e["kind"] == "ANSWER_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "subject_not_registered")
+        # 登记后受答与判分正常，且嫁接路径没有留下可判分的在途作答
+        eng.登记被测对象("subject-A")
+        eng.提交作答("Q1", "a")
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+
+    def test_已落判拒绝重判覆盖(self):
+        """语义裁判非确定时反复重判可重试直到 PASS——已落判一律拒绝重判。"""
+        eng = _make_engine()
+        eng.出题("Q1", "开放题", {"type": "semantic"})
+        eng.提交作答("Q1", "答")
+        flips = {"n": 0}
+
+        def flaky(t, a, c):
+            flips["n"] += 1
+            return {"verdict": "PASS" if flips["n"] >= 3 else "FAIL",
+                    "rationale": "第%d次" % flips["n"]}
+
+        eng.挂载语义判分器(flaky, "llm-judge", "v1")
+        self.assertEqual(eng.判分("Q1")["verdict"], "FAIL")
+        with self.assertRaises(ValueError):
+            eng.判分("Q1")
+        rej = [e for e in eng.ledger if e["kind"] == "SCORE_OVERWRITE_REJECTED"]
+        self.assertEqual(len(rej), 1)
+        self.assertEqual(rej[0]["payload"]["existing_verdict"], "FAIL")
+        self.assertEqual(eng.报告摘要()["rows"][0]["verdict"], "FAIL")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_判分失败未落判可重判(self):
+        """0.2.4 承诺保持：语义裁判执行失败未落判，修复后可直接重判。"""
+        eng = _make_engine()
+        eng.出题("Q1", "开放题", {"type": "semantic"})
+        eng.提交作答("Q1", "答")
+
+        def boom(t, a, c):
+            raise RuntimeError("裁判服务超时")
+
+        eng.挂载语义判分器(boom, "remote-judge", "v1")
+        with self.assertRaises(ValueError):
+            eng.判分("Q1")
+        self.assertNotIn("Q1", eng.results)  # 未落判
+        eng2 = _make_engine()
+        eng2.出题("Q1", "开放题", {"type": "semantic"})
+        eng2.提交作答("Q1", "答")
+        eng2.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS", "rationale": "修复后"},
+            "remote-judge", "v2")
+        self.assertEqual(eng2.判分("Q1")["verdict"], "PASS")
+
+    def test_语义裁判拒绝静默重挂(self):
+        """宽松裁判替换严格裁判即变相改分——重挂一律拒绝并留痕。"""
+        eng = _make_engine()
+        eng.出题("Q1", "开放题", {"type": "semantic"})
+        eng.提交作答("Q1", "答")
+        eng.挂载语义判分器(
+            lambda t, a, c: {"verdict": "FAIL", "rationale": "严格裁判"},
+            "strict-judge", "v1")
+        with self.assertRaises(ValueError):
+            eng.挂载语义判分器(
+                lambda t, a, c: {"verdict": "PASS", "rationale": "宽松裁判"},
+                "lenient-judge", "v1")
+        self.assertEqual(eng.semantic_judge["judge_id"], "strict-judge")
+        rej = [e for e in eng.ledger if e["kind"] == "SEMANTIC_JUDGE_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "remount_attempt")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_交叉裁判与主裁同源拒绝挂载(self):
+        """交叉裁判与主裁同源时双模校验形同虚设——挂载即拒绝。"""
+        eng = _make_engine()
+        _same = lambda t, a, c: {"verdict": "PASS", "rationale": "x"}
+        with self.assertRaises(ValueError):
+            eng.挂载语义判分器(
+                _same, "judge-x", "v1",
+                cross_check={"callable": _same, "judge_id": "judge-x", "version": "v1"})
+        rej = [e for e in eng.ledger if e["kind"] == "SEMANTIC_JUDGE_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "cross_same_as_primary")
+
+    def test_语义裁判与已登记被测同源拒绝挂载(self):
+        """被测已登记时，同源裁判在挂载口即拒绝（fail-early），判分口防线保持。"""
+        eng = _make_engine(judge="judge-b", subject="subject-A")
+        with self.assertRaises(判分分离违规):
+            eng.挂载语义判分器(
+                lambda t, a, c: {"verdict": "PASS", "rationale": "x"},
+                "subject-A", "v1")
