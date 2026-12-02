@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -249,43 +249,67 @@ class 评测引擎:
         })
         return self.semantic_judge
 
-    def _run_semantic(self, 题面, 答案, 判据):
+    def _run_semantic(self, 题号, 题面, 答案, 判据):
         cfg = self.semantic_judge
         if cfg["judge_id"] == self.subject:
             raise 判分分离违规(
                 "语义裁判（%s）与被测对象同源，拒绝判分" % cfg["judge_id"]
             )
         req = {"题面": 题面, "答案": 答案, "判据": 判据}
-        primary = cfg["callable"](题面, 答案, 判据)
-        entry = {
-            "level": LEVEL_SEMANTIC,
-            "判分模型": "%s@%s" % (cfg["judge_id"], cfg["version"]),
-            "请求哈希": _sha(_canonical(req)),
-            "输出哈希": _sha(_canonical(primary.get("rationale", ""))),
-            "rationale": primary.get("rationale", ""),
-        }
-        if cfg["cross_check"]:
-            cross = cfg["cross_check"]
-            if cross["judge_id"] == self.subject:
-                raise 判分分离违规(
-                    "交叉裁判（%s）与被测对象同源，拒绝判分" % cross["judge_id"]
-                )
-            second = cross["callable"](题面, 答案, 判据)
-            entry["交叉裁判"] = "%s@%s" % (cross["judge_id"], cross["version"])
-            entry["交叉输出哈希"] = _sha(_canonical(second.get("rationale", "")))
-            if second.get("verdict") != primary.get("verdict"):
-                entry.update({
-                    "verdict": "UNCERTAIN", "score": None,
-                    "note": "双模校验不一致，如实记录不判分（内测期不猜分）",
-                })
-                return entry
-        if primary.get("verdict") not in ("PASS", "FAIL"):
-            entry.update({"verdict": "UNCERTAIN", "score": None,
-                          "note": "裁判返回非法结论，按不确定处理"})
-        else:
-            entry.update({"verdict": primary["verdict"],
-                          "score": 1 if primary["verdict"] == "PASS" else 0})
-        return entry
+        stage = "primary"
+        try:
+            primary = cfg["callable"](题面, 答案, 判据)
+            if not isinstance(primary, dict):
+                # v0.2.4：裁判返回非字典（None、字符串等）不再裸崩 AttributeError
+                raise TypeError("裁判返回非字典（%s）" % type(primary).__name__)
+            entry = {
+                "level": LEVEL_SEMANTIC,
+                "判分模型": "%s@%s" % (cfg["judge_id"], cfg["version"]),
+                "请求哈希": _sha(_canonical(req)),
+                "输出哈希": _sha(_canonical(primary.get("rationale", ""))),
+                "rationale": primary.get("rationale", ""),
+            }
+            if cfg["cross_check"]:
+                cross = cfg["cross_check"]
+                if cross["judge_id"] == self.subject:
+                    raise 判分分离违规(
+                        "交叉裁判（%s）与被测对象同源，拒绝判分" % cross["judge_id"]
+                    )
+                stage = "cross"
+                second = cross["callable"](题面, 答案, 判据)
+                if not isinstance(second, dict):
+                    raise TypeError("交叉裁判返回非字典（%s）" % type(second).__name__)
+                entry["交叉裁判"] = "%s@%s" % (cross["judge_id"], cross["version"])
+                entry["交叉输出哈希"] = _sha(_canonical(second.get("rationale", "")))
+                if second.get("verdict") != primary.get("verdict"):
+                    entry.update({
+                        "verdict": "UNCERTAIN", "score": None,
+                        "note": "双模校验不一致，如实记录不判分（内测期不猜分）",
+                    })
+                    return entry
+            if primary.get("verdict") not in ("PASS", "FAIL"):
+                entry.update({"verdict": "UNCERTAIN", "score": None,
+                              "note": "裁判返回非法结论，按不确定处理"})
+            else:
+                entry.update({"verdict": primary["verdict"],
+                              "score": 1 if primary["verdict"] == "PASS" else 0})
+            return entry
+        except 判分分离违规:
+            raise
+        except Exception as e:
+            # v0.2.4：语义裁判执行异常（网络超时、内部崩溃）或返回畸形时，
+            # 与确定性判分路径（criterion_error）同等留痕——入链响亮失败，
+            # 不裸崩零留痕、不静默挂起；语义裁判错误不污染题项，修复后可直接重判
+            self._append("GRADING_REJECTED", {
+                "题号": 题号,
+                "reason": ("semantic_cross_error" if stage == "cross"
+                           else "semantic_judge_error"),
+                "detail": "%s: %s" % (type(e).__name__, e)})
+            raise ValueError(
+                "题号 %s 语义判分执行失败（%s: %s），已入链留痕；"
+                "语义裁判错误不污染题项，可修复后重判"
+                % (题号, type(e).__name__, e)
+            )
 
     # ---------- 判分（级联） ----------
     def 判分(self, 题号):
@@ -344,7 +368,7 @@ class 评测引擎:
             # 未挂载则如实挂起，不接真模型、不虚报分数
             if getattr(self, "semantic_judge", None):
                 result = self._run_semantic(
-                    self.questions[题号]["题面"], 答案, 判据
+                    题号, self.questions[题号]["题面"], 答案, 判据
                 )
             else:
                 result = {
@@ -584,6 +608,74 @@ def selftest():
     except 判分分离违规:
         sep3_ok = True
     check("交叉裁判与被测同源拒判", sep3_ok)
+
+    # 12 语义裁判执行异常/畸形返回入链响亮失败（v0.2.4：与确定性路径防御对齐）
+    def _boom_judge(t, a, c):
+        raise RuntimeError("裁判服务超时")
+
+    eng7 = 评测引擎("judge-boom", "v1")
+    eng7.登记被测对象("subj-boom")
+    eng7.出题("B1", "开放题", {"type": "semantic"})
+    eng7.提交作答("B1", "答")
+    eng7.挂载语义判分器(_boom_judge, "remote-judge", "v1")
+    boom_ok = False
+    try:
+        eng7.判分("B1")
+    except ValueError:
+        boom_ok = True
+    check("语义裁判抛异常响亮失败", boom_ok)
+    boom_events = [e for e in eng7.ledger
+                   if e["kind"] == "GRADING_REJECTED"
+                   and e["payload"].get("reason") == "semantic_judge_error"]
+    check("语义裁判异常入链留痕", len(boom_events) == 1
+          and "RuntimeError" in boom_events[0]["payload"]["detail"])
+    check("异常留痕后验链仍通过", eng7.verify_ledger())
+
+    def _none_judge(t, a, c):
+        return None
+
+    eng8 = 评测引擎("judge-none", "v1")
+    eng8.登记被测对象("subj-none")
+    eng8.出题("N1", "开放题", {"type": "semantic"})
+    eng8.提交作答("N1", "答")
+    eng8.挂载语义判分器(_none_judge, "buggy-judge", "v1")
+    none_ok = False
+    try:
+        eng8.判分("N1")
+    except ValueError:
+        none_ok = True
+    check("裁判返回非字典响亮失败不裸崩", none_ok)
+    check("畸形返回入链留痕",
+          any(e["kind"] == "GRADING_REJECTED"
+              and e["payload"].get("reason") == "semantic_judge_error"
+              and "TypeError" in e["payload"]["detail"]
+              for e in eng8.ledger))
+    check("畸形留痕后验链仍通过", eng8.verify_ledger())
+
+    def _ok_judge(t, a, c):
+        return {"verdict": "PASS", "rationale": "主裁正常"}
+
+    def _boom_cross(t, a, c):
+        raise ConnectionError("交叉裁判网络中断")
+
+    eng9 = 评测引擎("judge-xboom", "v1")
+    eng9.登记被测对象("subj-xboom")
+    eng9.出题("X9", "开放题", {"type": "semantic"})
+    eng9.提交作答("X9", "答")
+    eng9.挂载语义判分器(_ok_judge, "judge-x1", "v1",
+                        cross_check={"callable": _boom_cross,
+                                     "judge_id": "judge-x2", "version": "v1"})
+    xboom_ok = False
+    try:
+        eng9.判分("X9")
+    except ValueError:
+        xboom_ok = True
+    check("交叉裁判抛异常响亮失败", xboom_ok)
+    check("交叉裁判异常入链留痕",
+          any(e["kind"] == "GRADING_REJECTED"
+              and e["payload"].get("reason") == "semantic_cross_error"
+              and "ConnectionError" in e["payload"]["detail"]
+              for e in eng9.ledger))
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:

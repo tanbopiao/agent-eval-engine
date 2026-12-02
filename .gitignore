@@ -1,3 +1,7 @@
 __pycache__/
 .nfs*
 *.pyc
+build/
+dist/
+*.egg-info/
+.venv-build/
