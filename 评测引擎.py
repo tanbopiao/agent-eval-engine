@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2"
+__version__ = "0.2.1"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
