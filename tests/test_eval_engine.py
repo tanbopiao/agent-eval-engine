@@ -226,3 +226,61 @@ class 登记与拒绝留痕回归(unittest.TestCase):
         kinds = [e["kind"] for e in eng.ledger]
         self.assertIn("ANSWER_REJECTED", kinds)
         self.assertTrue(eng.verify_ledger())
+
+    def test_未知判据类型拒绝封印(self):
+        """v0.2.3：拼错的类型（如 exactt）拒绝入册，不放行到判分时静默挂起。"""
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", "题面", {"type": "exactt", "value": "a"})
+        kinds = [e["kind"] for e in eng.ledger]
+        self.assertIn("SEAL_REJECTED", kinds)
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "unknown_criterion_type")
+        self.assertNotIn("Q1", eng.questions)
+
+    def test_畸形regex判据拒绝封印(self):
+        """v0.2.3：pattern 无法编译的判据封印即拒，防判分时裸崩不入链。"""
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", "题面", {"type": "regex", "pattern": "([unclosed"})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "invalid_regex")
+
+    def test_畸形numeric判据拒绝封印(self):
+        """v0.2.3：value 不可转数字的 numeric 判据封印即拒。"""
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", "题面", {"type": "numeric", "value": "abc"})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "invalid_numeric_value")
+
+    def test_判分判据异常入链响亮失败(self):
+        """v0.2.3 纵深防御：绕过封印校验的畸形判据在判分时也须入链留痕。"""
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "numeric", "value": 42})
+        eng.提交作答("Q1", "答案是 42")
+        # 模拟旧版已封存的畸形题项：判据在封印时即畸形（封印哈希按畸形值算得），
+        # 从而绕过封印复核、直击判分执行
+        eng.questions["Q1"]["判据"]["value"] = "not-a-number"
+        eng.questions["Q1"]["封印"]["判据哈希"] = _core._sha(
+            _core._canonical(eng.questions["Q1"]["判据"]))
+        with self.assertRaises(ValueError):
+            eng.判分("Q1")
+        kinds = [e["kind"] for e in eng.ledger]
+        self.assertIn("GRADING_REJECTED", kinds)
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_判分封印复核遇畸形数据入链响亮失败(self):
+        """v0.2.3：封印复核遭遇不可序列化判据时入链留痕，不在复核处裸崩。"""
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "numeric", "value": 42})
+        eng.提交作答("Q1", "答案是 42")
+        # 封印后判据被篡改为不可序列化对象：复核重算哈希即失败
+        eng.questions["Q1"]["判据"]["value"] = object()
+        with self.assertRaises(ValueError):
+            eng.判分("Q1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "seal_check_error")
+        self.assertTrue(eng.verify_ledger())

@@ -29,12 +29,15 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
 LEVEL_SEMANTIC = "semantic"
 VERDICT_PENDING = "PENDING_SEMANTIC"
+# v0.2.3：引擎认识的判据类型全集——出题封印即校验，未知类型拒绝入册，
+# 不允许「封印成功、判分时静默挂起」的契约错位。
+KNOWN_CRITERION_TYPES = ("exact", "contains", "not_contains", "regex", "numeric", "semantic")
 
 
 def _sha(text):
@@ -140,6 +143,33 @@ class 评测引擎:
             raise ValueError("题号 %s 重复出题" % 题号)
         if not isinstance(判据, dict) or "type" not in 判据:
             raise ValueError("判据须为含 type 的对象（确定性规则或 semantic）")
+        # v0.2.3：封印前校验判据契约——未知类型拒绝入册（防判分时静默挂起）；
+        # regex/numeric 判据当场试算，畸形判据拒绝入册（防判分时裸崩不入链）。
+        if 判据["type"] not in KNOWN_CRITERION_TYPES:
+            self._append("SEAL_REJECTED", {
+                "题号": 题号, "reason": "unknown_criterion_type",
+                "type": str(判据["type"]),
+                "known": list(KNOWN_CRITERION_TYPES),
+            })
+            raise ValueError(
+                "判据类型 %r 引擎不认识，拒绝封印（放行会在判分时静默挂起；"
+                "已知类型：%s）" % (判据["type"], ", ".join(KNOWN_CRITERION_TYPES))
+            )
+        if 判据["type"] == "regex":
+            try:
+                re.compile(str(判据.get("pattern", "")))
+            except re.error as e:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_regex", "detail": str(e)})
+                raise ValueError("regex 判据的 pattern 无法编译（%s），拒绝封印" % e)
+        if 判据["type"] == "numeric":
+            try:
+                float(判据["value"])
+            except (KeyError, TypeError, ValueError) as e:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_numeric_value",
+                    "detail": str(e)})
+                raise ValueError("numeric 判据的 value 须可转数字，拒绝封印")
         sealed = {
             "题号": 题号,
             "题面哈希": _sha(_canonical(题面)),
@@ -268,8 +298,20 @@ class 评测引擎:
             raise ValueError("题号 %s 尚无作答" % 题号)
         # 封印复核：判分前重算题面与判据哈希，与出题封印比对，封印后被改动当场现形
         item = self.questions[题号]
-        if _sha(_canonical(item["题面"])) != item["封印"]["题面哈希"] or \
-                _sha(_canonical(item["判据"])) != item["封印"]["判据哈希"]:
+        try:
+            题面哈希 = _sha(_canonical(item["题面"]))
+            判据哈希 = _sha(_canonical(item["判据"]))
+        except Exception as e:
+            # v0.2.3：封印复核自身遭遇不可序列化的畸形数据时同样入链留痕，
+            # 不在复核处裸崩（畸形判据的拒绝路径之一）
+            self._append("GRADING_REJECTED", {
+                "题号": 题号, "reason": "seal_check_error", "detail": str(e)})
+            raise ValueError(
+                "题号 %s 封印复核失败（%s: %s），已入链留痕；"
+                "修复须新开评测实例重新出题" % (题号, type(e).__name__, e)
+            )
+        if 题面哈希 != item["封印"]["题面哈希"] or \
+                判据哈希 != item["封印"]["判据哈希"]:
             self._append("GRADING_REJECTED", {"题号": 题号, "reason": "seal_mismatch"})
             raise 封印失合(
                 "题号 %s 题面或判据与出题封印哈希不符，判分拒绝执行（封印后遭改动）" % 题号
@@ -279,7 +321,17 @@ class 评测引擎:
 
         result = None
         if 判据["type"] != "semantic":
-            hit = self._score_deterministic(判据, 答案)
+            try:
+                hit = self._score_deterministic(判据, 答案)
+            except Exception as e:
+                # v0.2.3 纵深防御：判据畸形绕过封印校验（如旧版已封存题项）时，
+                # 判分异常也须入链留痕并响亮失败，不裸崩、不静默挂起
+                self._append("GRADING_REJECTED", {
+                    "题号": 题号, "reason": "criterion_error", "detail": str(e)})
+                raise ValueError(
+                    "题号 %s 判据在判分时执行失败（%s: %s），已入链留痕；"
+                    "修复须新开评测实例重新出题" % (题号, type(e).__name__, e)
+                )
             if hit is not None:
                 result = {
                     "verdict": "PASS" if hit else "FAIL",
