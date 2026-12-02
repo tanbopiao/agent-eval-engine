@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -109,14 +109,26 @@ class 评测引擎:
 
     # ---------- 参赛登记 ----------
     def 登记被测对象(self, subject_id):
+        if self.subject is not None:
+            # v0.2.2：拒绝静默更换被测对象——中途换名会把先前作答记到新身份名下，
+            # 且先以裁判同名登记再改名可绕过分离纪律；重评须新开评测实例
+            self._append("SUBJECT_SWAP_REJECTED", {
+                "registered": self.subject, "attempted": subject_id})
+            raise ValueError(
+                "被测对象已登记（%s），拒绝静默更换（作答归属与分离纪律依赖身份不变；"
+                "重评须新开评测实例）" % self.subject
+            )
         self.subject = subject_id
         self._append("SUBJECT_REGISTERED", {"subject": subject_id})
         return subject_id
 
     def _check_separation(self):
         if self.subject is None:
+            self._append("GRADING_REJECTED", {"reason": "subject_not_registered"})
             raise 参赛未登记("被测对象未登记，拒绝判分")
         if self.subject == self.judge["name"]:
+            self._append("GRADING_REJECTED", {
+                "reason": "separation_violation", "subject": self.subject})
             raise 判分分离违规(
                 "判分模型与被测对象同源（%s），判分结果不可复算，拒绝执行" % self.subject
             )
@@ -124,6 +136,7 @@ class 评测引擎:
     # ---------- 出题（封印） ----------
     def 出题(self, 题号, 题面, 判据):
         if 题号 in self.questions:
+            self._append("SEAL_REJECTED", {"题号": 题号, "reason": "duplicate"})
             raise ValueError("题号 %s 重复出题" % 题号)
         if not isinstance(判据, dict) or "type" not in 判据:
             raise ValueError("判据须为含 type 的对象（确定性规则或 semantic）")
@@ -145,8 +158,10 @@ class 评测引擎:
     # ---------- 受控作答 ----------
     def 提交作答(self, 题号, 答案, 元数据=None):
         if 题号 not in self.questions:
+            self._append("ANSWER_REJECTED", {"题号": 题号, "reason": "not_sealed"})
             raise 题项不存在("题号 %s 未出题" % 题号)
         if 题号 in self.answers:
+            self._append("ANSWER_REJECTED", {"题号": 题号, "reason": "overwrite_attempt"})
             raise ValueError(
                 "题号 %s 已有作答，拒绝静默覆盖（作答一经提交不可改；重评须新开评测实例，"
                 "否则报告结论与台账答案哈希错位）" % 题号
@@ -246,13 +261,16 @@ class 评测引擎:
     def 判分(self, 题号):
         self._check_separation()
         if 题号 not in self.questions:
+            self._append("GRADING_REJECTED", {"题号": 题号, "reason": "not_sealed"})
             raise 题项不存在("题号 %s 未出题" % 题号)
         if 题号 not in self.answers:
+            self._append("GRADING_REJECTED", {"题号": 题号, "reason": "no_answer"})
             raise ValueError("题号 %s 尚无作答" % 题号)
         # 封印复核：判分前重算题面与判据哈希，与出题封印比对，封印后被改动当场现形
         item = self.questions[题号]
         if _sha(_canonical(item["题面"])) != item["封印"]["题面哈希"] or \
                 _sha(_canonical(item["判据"])) != item["封印"]["判据哈希"]:
+            self._append("GRADING_REJECTED", {"题号": 题号, "reason": "seal_mismatch"})
             raise 封印失合(
                 "题号 %s 题面或判据与出题封印哈希不符，判分拒绝执行（封印后遭改动）" % 题号
             )
@@ -405,6 +423,30 @@ def selftest():
     except ValueError:
         overwrite_ok = True
     check("作答重复提交拒绝覆盖", overwrite_ok)
+
+    # 5d 被测对象不可静默重登记（v0.2.2：换名会把作答记到新身份名下，且可绕过分离纪律）
+    swap_ok = False
+    try:
+        engs = 评测引擎("judge-s", "v1")
+        engs.登记被测对象("subj-s")
+        engs.登记被测对象("subj-s2")  # 中途换名
+    except ValueError:
+        swap_ok = True
+    check("被测对象重复登记拒绝换名", swap_ok)
+    check("换名拒绝后原身份不变", engs.subject == "subj-s")
+
+    # 5e 拒绝路径入链留痕（v0.2.2：探针攻击在防篡改台账可查）
+    engs.verify_ledger()
+    kinds = [e["kind"] for e in engs.ledger]
+    check("换名拒绝事件入链", "SUBJECT_SWAP_REJECTED" in kinds)
+    check("拒绝留痕后验链仍通过", engs.verify_ledger())
+    probe_ok = False
+    try:
+        engs.提交作答("不存在题号", "x")
+    except 题项不存在:
+        probe_ok = True
+    check("未出题作答拒绝", probe_ok)
+    check("作答拒绝事件入链", "ANSWER_REJECTED" in [e["kind"] for e in engs.ledger])
 
     # 6 台账：验链通过 + 篡改现形
     check("台账验链通过", eng.verify_ledger())

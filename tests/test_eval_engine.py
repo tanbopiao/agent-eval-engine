@@ -205,3 +205,24 @@ class 封印复核与作答不可变回归(unittest.TestCase):
             eng.提交作答("Q1", "b")
         # 原作答与判分结论保持一致，未被覆盖
         self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+
+
+class 登记与拒绝留痕回归(unittest.TestCase):
+    """2026-12-02 增量：被测对象拒绝静默换名＋拒绝路径入链留痕。"""
+
+    def test_被测对象重复登记拒绝换名(self):
+        eng = _make_engine(subject="subject-A")
+        with self.assertRaises(ValueError):
+            eng.登记被测对象("subject-B")
+        # 原身份不变，作答归属不受影响
+        self.assertEqual(eng.subject, "subject-A")
+
+    def test_重复提交拒绝事件入链(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        with self.assertRaises(ValueError):
+            eng.提交作答("Q1", "b")
+        kinds = [e["kind"] for e in eng.ledger]
+        self.assertIn("ANSWER_REJECTED", kinds)
+        self.assertTrue(eng.verify_ledger())
