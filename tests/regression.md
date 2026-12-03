@@ -22,6 +22,8 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 
 | 2026-12-03 | v0.3.1 评分点权重校验（封印校验不核权重破口）：binary_rubric 封印校验核结构/kind/正则唯独不核 weight——负权重把加权得分抬过 1（权重 1 与 -0.5 过一挂一得 2.0）、NaN 权重让 verdict=PASS 携带 NaN 分数、字符串权重封印入册后判分必炸题项永久无法落判；修复为封印侧权重须为正的有限数值（bool 除外）拒绝入册，判分侧同口径拦截兜旧版已封存题项（criterion_error 入链响亮失败） | 62 例全绿（自测 68/68） |
 
+| 2026-12-03 | v0.3.2 评分点参数域校验（at_least 恒过判定器破口）：must_show_intermediate 的 at_least 封印不核——0/负数让 len(hits)>=need 恒真，答案毫无中间产物标记也判 PASS 1.0（治「把长任务压成单步」的检测形同虚设，与负权重抬分同族），非数值判分时 int() 才炸（封印声称拒绝畸形却放行到判分）；同族修复 must_regex pattern/must_be_absent patterns 非字符串令 re.compile 抛 TypeError 逃逸（except re.error 不捕获），封印裸崩且 SEAL_REJECTED 不入链，must_mention_confound 自定义 patterns 补同口径校验；修复为封印侧 at_least 须为 ≥1 整数（bool 除外）、正则参数须为字符串（列表）且可编译拒绝入册，判分侧 at_least 同口径拦截兜旧版已封存题项 | 67 例全绿（自测 68/68） |
+
 ## 回归铁律
 
 1. **篡改现形回归**：`test_篡改现形` 永不删除——台账验链是本引擎的存在理由；

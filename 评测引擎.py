@@ -85,7 +85,15 @@ def _judge_point(pt, text):
         return False, "未识别共同驱动项，也未声明相关不等于因果"
     if kind == "must_show_intermediate":
         markers = pt.get("markers") or ["口径", "差异", "核对", "清单", "步骤"]
-        need = int(pt.get("at_least", 2))
+        # v0.3.2：at_least 须为 ≥1 的整数（bool 除外）——0/负数让 len(hits) >= need
+        # 恒真，评分点恒 PASS（无标记答案也判过，治「把长任务压成单步」的检测形同
+        # 虚设，与负权重抬分同族）；非数值判分时 int() 裸崩。封印与判分两侧同口径。
+        raw = pt.get("at_least", 2)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise ValueError(
+                "评分点 %r at_least 非法（%r）：须为 ≥1 的整数，拒绝落判"
+                % (pt.get("id"), raw))
+        need = raw
         hits = [m for m in markers if m in text]
         if len(hits) >= need:
             return True, "命中中间产物标记：" + "、".join(hits)
@@ -298,9 +306,34 @@ class 评测引擎:
                         err = ("评分点 %r 权重非法（%r）：须为正的有限数值"
                                % (pt.get("id"), pt.get("weight", 1)))
                         break
+                    if pt["kind"] == "must_show_intermediate":
+                        # v0.3.2：at_least 同口径校验——0/负数恒 PASS、非数值判分必炸，
+                        # 封印即拒（与 weight 校验同口径）
+                        raw = pt.get("at_least", 2)
+                        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+                            err = ("评分点 %r at_least 非法（%r）：须为 ≥1 的整数"
+                                   % (pt.get("id"), raw))
+                            break
+                    if pt["kind"] == "must_mention_confound":
+                        # v0.3.2：自定义 patterns 须为字符串列表且可编译——非法正则
+                        # 放行会在判分时才失败（契约错位），字符串会被逐字迭代
+                        pats = pt.get("patterns")
+                        if pats is not None:
+                            if not isinstance(pats, list) or \
+                                    not all(isinstance(p, str) for p in pats):
+                                err = "must_mention_confound patterns 须为字符串列表"
+                                break
+                            try:
+                                for p in pats:
+                                    re.compile(p)
+                            except re.error as e2:
+                                err = "must_mention_confound pattern 无法编译（%s）" % e2
+                                break
                     if pt["kind"] == "must_regex":
-                        if not pt.get("pattern"):
-                            err = "must_regex 评分点须含 pattern"
+                        # v0.3.2：pattern 须为字符串——非字符串 re.compile 抛 TypeError
+                        # 不被 re.error 捕获，封印裸崩且拒绝路径不入链
+                        if not isinstance(pt.get("pattern"), str) or not pt["pattern"]:
+                            err = "must_regex 评分点须含字符串 pattern"
                             break
                         try:
                             re.compile(pt["pattern"])
@@ -308,7 +341,14 @@ class 评测引擎:
                             err = "must_regex pattern 无法编译（%s）" % e2
                             break
                     if pt["kind"] == "must_be_absent":
-                        for p in pt.get("patterns", []):
+                        # v0.3.2：patterns 须为字符串列表——非字符串项 re.compile 抛
+                        # TypeError 裸崩不入链；patterns 为字符串时会被逐字迭代静默退化
+                        pats = pt.get("patterns", [])
+                        if not isinstance(pats, list) or \
+                                not all(isinstance(p, str) for p in pats):
+                            err = "must_be_absent patterns 须为字符串列表"
+                            break
+                        for p in pats:
                             try:
                                 re.compile(p)
                             except re.error as e2:

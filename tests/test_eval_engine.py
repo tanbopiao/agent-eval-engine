@@ -609,6 +609,86 @@ class 评分点权重校验回归(unittest.TestCase):
         self.assertEqual(r["score"], 1.0)
 
 
+class 评分点参数域校验回归(unittest.TestCase):
+    """v0.3.2：封印校验漏核 at_least 与正则类型破口——
+    at_least 0/负数让 must_show_intermediate 恒 PASS（无标记答案也判过），
+    非字符串 pattern 令封印 TypeError 裸崩且拒绝路径不入链。"""
+
+    def test_at_least零与负数拒绝封印(self):
+        for bad in (0, -5):
+            eng = _make_engine()
+            with self.assertRaises(ValueError):
+                eng.出题("P1", "坏阈值",
+                         {"type": "binary_rubric", "points": [
+                             {"id": "p1", "kind": "must_show_intermediate",
+                              "at_least": bad, "weight": 1}]})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "invalid_binary_rubric")
+
+    def test_at_least非数值拒绝封印(self):
+        for bad in ("all", None, 2.5, True):
+            eng = _make_engine()
+            with self.assertRaises(ValueError):
+                eng.出题("P2", "坏阈值",
+                         {"type": "binary_rubric", "points": [
+                             {"id": "p1", "kind": "must_show_intermediate",
+                              "at_least": bad, "weight": 1}]})
+
+    def test_旧版已封存非法at_least判分响亮失败入链(self):
+        # 纵深防御：绕过封印校验直接注入畸形判据（模拟旧版已封存题项），
+        # 判分侧拦截走 criterion_error 入链，不产出恒 PASS 分数
+        eng = _make_engine()
+        from 评测引擎 import _canonical, _sha
+        eng.questions["P3"] = {
+            "题面": "旧题",
+            "判据": {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_show_intermediate",
+                 "at_least": 0, "weight": 1}]},
+            "封印": {"题号": "P3", "题面哈希": _sha(_canonical("旧题")),
+                     "判据哈希": "", "判据类型": "binary_rubric",
+                     "sealed_at": "2026-12-03T00:00:00+08:00"},
+        }
+        eng.questions["P3"]["封印"]["判据哈希"] = _sha(
+            _canonical(eng.questions["P3"]["判据"]))
+        eng.提交作答("P3", "毫无标记")
+        with self.assertRaises(ValueError):
+            eng.判分("P3")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_非字符串正则拒绝封印且入链(self):
+        # 修复前：must_regex pattern=123 / must_be_absent patterns=[123] 令
+        # re.compile 抛 TypeError 逃逸，SEAL_REJECTED 不入链（拒绝路径裸崩）
+        for crit in (
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_regex", "pattern": 123}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_be_absent", "patterns": [123]}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_be_absent", "patterns": "abc"}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_mention_confound", "patterns": "["}]},
+        ):
+            eng = _make_engine()
+            with self.assertRaises(ValueError):
+                eng.出题("P4", "坏正则", crit)
+            rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+            self.assertEqual(rej["payload"]["reason"], "invalid_binary_rubric")
+
+    def test_合法at_least与patterns判分不受影响(self):
+        eng = _make_engine()
+        eng.出题("P5", "好参数",
+                 {"type": "binary_rubric", "points": [
+                     {"id": "p1", "kind": "must_show_intermediate",
+                      "markers": ["口径", "差异", "核对"], "at_least": 2, "weight": 1},
+                     {"id": "p2", "kind": "must_mention_confound",
+                      "patterns": ["混杂(因素|变量)"], "weight": 1}]})
+        eng.提交作答("P5", "有口径有差异，并指出混杂因素")
+        r = eng.判分("P5")
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["score"], 1.0)
+
+
 class 试题集组织校验回归(unittest.TestCase):
     """v0.3.0：三层占比、九格覆盖矩阵、统计门槛。"""
 
