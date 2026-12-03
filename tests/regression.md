@@ -11,6 +11,7 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 
 | 日期 | 触发改动 | 回归结论 |
 | --- | --- | --- |
+| 2026-12-03 | v0.2.6 作答哈希复核：作答对象按引用存留，提交后原地私改（可变作答）判分照常消费改过的答案而台账作证原哈希——判分前重算作答哈希与受答记录比对，失合拒绝（answer_mismatch）入链；顺带补齐出题/受答不可序列化对象的拒绝路径入链（SEAL_REJECTED / ANSWER_REJECTED reason=unserializable） | 37 例全绿（自测 48/48） |
 | 2026-11-28 | 首次建立独立测试目录（自 tests/ 内嵌 selftest 沉淀而来），覆盖封印/确定性判分/分离纪律/语义挂起/台账防篡改五域 | 23 例全绿 |
 | 2026-12-02 | 判据契约封印校验增量：未知判据类型/畸形 regex/畸形 numeric 出题拒绝入链，判分执行与封印复核异常入链（criterion_error / seal_check_error） | 27 例全绿 |
 

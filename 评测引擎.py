@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -144,6 +144,16 @@ class 评测引擎:
             raise ValueError("题号 %s 重复出题" % 题号)
         if not isinstance(判据, dict) or "type" not in 判据:
             raise ValueError("判据须为含 type 的对象（确定性规则或 semantic）")
+        # v0.2.6：封印哈希计算先于入册——题面/判据不可序列化时拒绝路径入链留痕，
+        # 不裸崩零留痕（拒绝路径不入审计链）
+        try:
+            题面哈希 = _sha(_canonical(题面))
+            判据哈希 = _sha(_canonical(判据))
+        except Exception as e:
+            self._append("SEAL_REJECTED", {
+                "题号": 题号, "reason": "unserializable", "detail": str(e)})
+            raise ValueError(
+                "题面或判据无法规范化序列化（%s: %s），拒绝封印" % (type(e).__name__, e))
         # v0.2.3：封印前校验判据契约——未知类型拒绝入册（防判分时静默挂起）；
         # regex/numeric 判据当场试算，畸形判据拒绝入册（防判分时裸崩不入链）。
         if 判据["type"] not in KNOWN_CRITERION_TYPES:
@@ -173,10 +183,10 @@ class 评测引擎:
                 raise ValueError("numeric 判据的 value 须可转数字，拒绝封印")
         sealed = {
             "题号": 题号,
-            "题面哈希": _sha(_canonical(题面)),
+            "题面哈希": 题面哈希,
             "判据类型": 判据["type"],
             # 判据与题面分开发布：判据哈希入册，判据原文按披露边界管理（内测期不随题公开）
-            "判据哈希": _sha(_canonical(判据)),
+            "判据哈希": 判据哈希,
             "sealed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         self.questions[题号] = {"题面": 题面, "判据": 判据, "封印": sealed}
@@ -205,9 +215,17 @@ class 评测引擎:
                 "题号 %s 已有作答，拒绝静默覆盖（作答一经提交不可改；重评须新开评测实例，"
                 "否则报告结论与台账答案哈希错位）" % 题号
             )
+        # v0.2.6：作答哈希计算失败（不可序列化对象）时拒绝路径入链留痕，不裸崩零留痕
+        try:
+            答案哈希 = _sha(_canonical(答案))
+        except Exception as e:
+            self._append("ANSWER_REJECTED", {
+                "题号": 题号, "reason": "unserializable", "detail": str(e)})
+            raise ValueError(
+                "作答无法规范化序列化（%s: %s），拒绝受答" % (type(e).__name__, e))
         record = {
             "答案": 答案,
-            "答案哈希": _sha(_canonical(答案)),
+            "答案哈希": 答案哈希,
             "元数据": 元数据 or {},
             "answered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -386,8 +404,26 @@ class 评测引擎:
             raise 封印失合(
                 "题号 %s 题面或判据与出题封印哈希不符，判分拒绝执行（封印后遭改动）" % 题号
             )
+        # v0.2.6：作答哈希复核——作答对象按引用存留，提交方持有同一引用可在提交后
+        # 原地私改（可变作答），判分若不复核就会拿改过的答案落判，而台账作证的仍是
+        # 提交时的答案哈希——报告结论与台账答案哈希错位（封印后对象可变不复核的作答侧实例）。
         判据 = item["判据"]
         答案 = self.answers[题号]["答案"]
+        try:
+            答案哈希 = _sha(_canonical(答案))
+        except Exception as e:
+            self._append("GRADING_REJECTED", {
+                "题号": 题号, "reason": "answer_check_error", "detail": str(e)})
+            raise ValueError(
+                "题号 %s 作答复核失败（%s: %s），已入链留痕；作答提交后遭不可序列化改动"
+                % (题号, type(e).__name__, e))
+        if 答案哈希 != self.answers[题号]["答案哈希"]:
+            self._append("GRADING_REJECTED", {
+                "题号": 题号, "reason": "answer_mismatch",
+                "recorded": self.answers[题号]["答案哈希"], "current": 答案哈希})
+            raise 封印失合(
+                "题号 %s 作答与受答哈希不符，判分拒绝执行（作答提交后遭改动）" % 题号
+            )
 
         result = None
         if 判据["type"] != "semantic":

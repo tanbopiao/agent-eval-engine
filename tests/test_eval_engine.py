@@ -218,6 +218,55 @@ class 封印复核与作答不可变回归(unittest.TestCase):
         self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
 
 
+class 作答哈希复核回归(unittest.TestCase):
+    """v0.2.6 修复回归：作答哈希只封不核——作答对象按引用存留，提交方持有
+    同一引用可在提交后原地私改（可变作答），判分若不复核就拿改过的答案落判，
+    而台账作证的仍是提交时的答案哈希（报告结论与台账错位）。"""
+
+    def _semantic_engine(self):
+        eng = _make_engine()
+        eng.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS" if "key-code" in str(a) else "FAIL",
+                             "rationale": "checked"},
+            "judge-x", "v1")
+        eng.出题("Q1", "题面", {"type": "semantic"})
+        return eng
+
+    def test_作答提交后私改判分现形(self):
+        eng = self._semantic_engine()
+        ans = {"text": "i-dont-know"}
+        eng.提交作答("Q1", ans)
+        ans["text"] = "key-code-12345"  # 提交后原地私改（同一引用）
+        with self.assertRaises(_core.封印失合):
+            eng.判分("Q1")
+        # 拒绝入链留痕，且台账作答哈希未被改动
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "answer_mismatch")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_未改作答正常判分(self):
+        eng = self._semantic_engine()
+        eng.提交作答("Q1", {"text": "key-code-1"})
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+
+    def test_不可序列化作答拒绝入链(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        with self.assertRaises(ValueError):
+            eng.提交作答("Q1", {"x": object()})  # object 不可 JSON 序列化
+        rej = [e for e in eng.ledger if e["kind"] == "ANSWER_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "unserializable")
+        self.assertNotIn("Q1", eng.answers)
+
+    def test_不可序列化题面拒绝封印入链(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", {"bad": object()}, {"type": "exact", "value": "a"})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "unserializable")
+        self.assertNotIn("Q1", eng.questions)
+
+
 class 登记与拒绝留痕回归(unittest.TestCase):
     """2026-12-02 增量：被测对象拒绝静默换名＋拒绝路径入链留痕。"""
 
