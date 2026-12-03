@@ -25,11 +25,12 @@
 
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -104,11 +105,27 @@ def _judge_point(pt, text):
     raise ValueError("未知判定器：%s" % kind)
 
 
+def _valid_weight(w):
+    """v0.3.1：评分点权重须为正的有限数值（bool 除外）。
+
+    破口机理（封印校验不核权重）：负权重可把加权得分抬过 1（如权重 1 与 -0.5
+    两点，过一挂一得 2.0）；NaN 权重让 verdict=PASS 携带 NaN 分数，下游阈值
+    比较全部失灵；字符串权重封印入册后判分必炸，题项永久无法落判。封印与判分
+    两侧同口径拦截（判分侧兜旧版已封存题项，异常走 criterion_error 响亮失败）。
+    """
+    return isinstance(w, (int, float)) and not isinstance(w, bool) \
+        and math.isfinite(w) and w > 0
+
+
 def _score_binary_rubric(判据, 答案):
     """整套二元评分点判定：返回 PASS/FAIL、加权得分与失效清单。"""
     points = 判据.get("points") or []
     results = []
     for pt in points:
+        if not _valid_weight(pt.get("weight", 1)):
+            raise ValueError(
+                "评分点 %r 权重非法（%r）：须为正的有限数值，拒绝落判"
+                % (pt.get("id"), pt.get("weight", 1)))
         ok, evidence = _judge_point(pt, 答案)
         results.append({"id": pt["id"], "verdict": ok,
                         "weight": pt.get("weight", 1), "evidence": evidence})
@@ -274,6 +291,12 @@ class 评测引擎:
                         break
                     if pt["kind"] not in RUBRIC_KINDS:
                         err = "未知判定器 %r（已知：%s）" % (pt["kind"], ", ".join(RUBRIC_KINDS))
+                        break
+                    # v0.3.1：权重同口径校验——负权重抬分/NaN 分数/字符串权重判分必炸，
+                    # 封印即拒（畸形判据拒绝入册的声称范围补齐到 weight）
+                    if not _valid_weight(pt.get("weight", 1)):
+                        err = ("评分点 %r 权重非法（%r）：须为正的有限数值"
+                               % (pt.get("id"), pt.get("weight", 1)))
                         break
                     if pt["kind"] == "must_regex":
                         if not pt.get("pattern"):

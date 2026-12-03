@@ -552,6 +552,63 @@ class 二元评分点判定回归(unittest.TestCase):
         self.assertTrue(eng.verify_ledger())
 
 
+class 评分点权重校验回归(unittest.TestCase):
+    """v0.3.1：封印校验不核权重破口——负权重抬分、NaN 分数、字符串权重判分必炸。"""
+
+    def test_负权重拒绝封印(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("W1", "坏权重",
+                     {"type": "binary_rubric", "points": [
+                         {"id": "p1", "kind": "must_regex", "pattern": "结论", "weight": 1},
+                         {"id": "p2", "kind": "must_regex",
+                          "pattern": "绝无仅有XYZ", "weight": -0.5}]})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "invalid_binary_rubric")
+
+    def test_NaN与字符串权重拒绝封印(self):
+        for bad in (float("nan"), float("inf"), "3", True, 0):
+            eng = _make_engine()
+            with self.assertRaises(ValueError):
+                eng.出题("W2", "坏权重",
+                         {"type": "binary_rubric", "points": [
+                             {"id": "p1", "kind": "must_regex",
+                              "pattern": "结论", "weight": bad}]})
+
+    def test_旧版已封存非法权重判分响亮失败入链(self):
+        # 纵深防御：绕过封印校验直接注入畸形判据（模拟旧版已封存题项），
+        # 判分侧拦截走 criterion_error 入链，不产出 >1/NaN 分数
+        eng = _make_engine()
+        from 评测引擎 import _canonical, _sha
+        eng.questions["W3"] = {
+            "题面": "旧题",
+            "判据": {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_regex", "pattern": "结论", "weight": -1}]},
+            "封印": {"题号": "W3", "题面哈希": _sha(_canonical("旧题")),
+                     "判据哈希": "", "判据类型": "binary_rubric",
+                     "sealed_at": "2026-12-03T00:00:00+08:00"},
+        }
+        # 使封印复核通过：判据哈希与封印一致
+        eng.questions["W3"]["封印"]["判据哈希"] = _sha(_canonical(eng.questions["W3"]["判据"]))
+        eng.提交作答("W3", "有结论")
+        with self.assertRaises(ValueError):
+            eng.判分("W3")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_合法权重判分不受影响(self):
+        eng = _make_engine()
+        eng.出题("W4", "好权重",
+                 {"type": "binary_rubric", "points": [
+                     {"id": "p1", "kind": "must_regex", "pattern": "结论", "weight": 2},
+                     {"id": "p2", "kind": "must_regex",
+                      "pattern": "过程", "weight": 0.5}]})
+        eng.提交作答("W4", "有结论有过程")
+        r = eng.判分("W4")
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["score"], 1.0)
+
+
 class 试题集组织校验回归(unittest.TestCase):
     """v0.3.0：三层占比、九格覆盖矩阵、统计门槛。"""
 
