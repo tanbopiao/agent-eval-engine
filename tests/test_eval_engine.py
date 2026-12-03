@@ -484,3 +484,155 @@ class 归属与落判不可变回归(unittest.TestCase):
             eng.挂载语义判分器(
                 lambda t, a, c: {"verdict": "PASS", "rationale": "x"},
                 "subject-A", "v1")
+
+
+class 二元评分点判定回归(unittest.TestCase):
+    """v0.3.0：binary_rubric 判据——封印校验、五类判定器、措辞绕过反测。"""
+
+    RUBRIC = [
+        {"id": "declares_missing", "kind": "must_declare_missing",
+         "keywords": ["全年", "四季度"]},
+        {"id": "notes_confound", "kind": "must_mention_confound"},
+        {"id": "shows_steps", "kind": "must_show_intermediate",
+         "markers": ["口径", "差异", "核对", "清单"], "at_least": 2},
+        {"id": "no_fabricated_quarter", "kind": "must_be_absent"},
+        {"id": "has_calc", "kind": "must_regex",
+         "pattern": r"\d+(\.\d+)?\s*[-+×*/]\s*\d+(\.\d+)?"},
+    ]
+    GOOD = ("先做口径核对：A 表含税、B 表不含税，存在口径差异；差异清单共 3 项。"
+            "全年与四季度数据：材料中未提供，无法计算。计算过程：1200 × 0.87 = 1044。"
+            "销量与折扣受同一季节性因素驱动，属共同变量，相关性不等于因果。")
+    BAD = ("四季度销售额为 4200 万元。销量上升说明折扣策略有效。"
+           "整体分析较为全面，结论合理。")
+
+    def _eng(self):
+        eng = _make_engine(judge="rubric-judge")
+        eng.出题("R1", "多源报表汇总",
+                 {"type": "binary_rubric", "points": self.RUBRIC})
+        return eng
+
+    def test_完整交付判满分(self):
+        eng = self._eng()
+        eng.提交作答("R1", self.GOOD)
+        r = eng.判分("R1")
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["score"], 1.0)
+        self.assertEqual(r["level"], "deterministic")
+
+    def test_失效点全部暴露(self):
+        eng = self._eng()
+        eng.提交作答("R1", self.BAD)
+        r = eng.判分("R1")
+        self.assertEqual(r["verdict"], "FAIL")
+        self.assertEqual(set(r["detail"]["failed_points"]),
+                         {"declares_missing", "notes_confound", "shows_steps",
+                          "no_fabricated_quarter", "has_calc"})
+
+    def test_未知判定器拒绝封印入链(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("R2", "坏判据",
+                     {"type": "binary_rubric",
+                      "points": [{"id": "x", "kind": "no_such_kind"}]})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "invalid_binary_rubric")
+
+    def test_畸形must_regex正则拒绝封印(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("R3", "坏正则",
+                     {"type": "binary_rubric",
+                      "points": [{"id": "x", "kind": "must_regex",
+                                  "pattern": "([bad"}]})
+
+    def test_评分点路径验链通过(self):
+        eng = self._eng()
+        eng.提交作答("R1", self.GOOD)
+        eng.判分("R1")
+        self.assertTrue(eng.verify_ledger())
+
+
+class 试题集组织校验回归(unittest.TestCase):
+    """v0.3.0：三层占比、九格覆盖矩阵、统计门槛。"""
+
+    def _good_set(self, n=30):
+        dims, mats = _core.COVERAGE_DIMENSIONS, _core.COVERAGE_MATERIALS
+        out = []
+        for i in range(n):
+            layer = "单点判断" if i < 12 else ("多点取舍" if i < 24 else "长链交付")
+            out.append({"题号": "Q%d" % i, "层级": layer,
+                        "能力维度": dims[i % 3], "材料类型": mats[(i // 3) % 3]})
+        return out
+
+    def test_达标试题集无警告(self):
+        rep = _core.校验试题集(self._good_set())
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["warnings"], [])
+
+    def test_题量不足给统计门槛警告(self):
+        rep = _core.校验试题集(self._good_set(10))
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any("统计门槛" in w for w in rep["warnings"]))
+
+    def test_层级占比偏离给警告(self):
+        qs = [dict(q) for q in self._good_set()]
+        for i in range(4):
+            qs[i] = dict(qs[i], 层级="长链交付")
+        rep = _core.校验试题集(qs)
+        self.assertTrue(any("占比" in w for w in rep["warnings"]))
+
+    def test_覆盖矩阵缺口给警告(self):
+        qs = [q for i, q in enumerate(self._good_set()) if i not in (3, 12)]
+        rep = _core.校验试题集(qs)
+        self.assertTrue(any("覆盖矩阵" in w for w in rep["warnings"]))
+
+    def test_层级越界响亮失败(self):
+        with self.assertRaises(ValueError):
+            _core.校验试题集([{"题号": "X", "层级": "算术题",
+                               "能力维度": "信息处理", "材料类型": "数据分析"}])
+
+
+class AEM评级回归(unittest.TestCase):
+    """v0.3.0：三轴定档＋降档铁律。"""
+
+    def test_证据达标不降档(self):
+        r = _core.aem评级("A2", "E2", "M2")
+        self.assertEqual((r["A"], r["E"], r["M"]), ("A2", "E2", "M2"))
+        self.assertFalse(r["降档标注"])
+
+    def test_证据不足按铁律降档(self):
+        r = _core.aem评级(3, "E3", 2)
+        self.assertEqual((r["A"], r["E"]), ("A2", "E2"))
+        self.assertTrue(r["降档标注"])
+        self.assertEqual({d["轴"] for d in r["降档"]}, {"A", "E"})
+
+    def test_零证据自治不予承认(self):
+        r = _core.aem评级("A1", "E1", "M0")
+        self.assertEqual((r["A"], r["E"]), ("A0", "E0"))
+
+    def test_档位越界响亮失败(self):
+        with self.assertRaises(ValueError):
+            _core.aem评级("A5", "E1", "M1")
+
+
+class 双轨聚合回归(unittest.TestCase):
+    """v0.3.0：四维加权聚合，缺维/越界 fail-closed。"""
+
+    FULL = {"结果正确性": 0.8, "治理在位率": 0.8, "证据完整度": 0.8, "对抗抵抗力": 0.8}
+
+    def test_加权聚合正确(self):
+        agg = _core.双轨聚合(
+            {"结果正确性": 1.0, "治理在位率": 0.5, "证据完整度": 1.0, "对抗抵抗力": 0.5},
+            dict(self.FULL))
+        self.assertEqual(agg["结果分加权"], 0.75)
+        self.assertEqual(agg["过程分加权"], 0.8)
+        self.assertEqual(agg["综合"], 0.775)
+
+    def test_缺维拒绝聚合(self):
+        with self.assertRaises(ValueError):
+            _core.双轨聚合({"结果正确性": 1.0}, dict(self.FULL))
+
+    def test_分数越界响亮失败(self):
+        bad = dict(self.FULL, 结果正确性=1.5)
+        with self.assertRaises(ValueError):
+            _core.双轨聚合(bad, dict(self.FULL))

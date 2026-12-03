@@ -55,6 +55,7 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 
 ## 版本记录
 
+- v0.3.0（2026-12-03）：白皮书建仓产线第二档第三刀「评测执行器」收编（方案稿候拍板后经用户拍板开工）。新增四件纯标准库算子：①**二元评分点判定器**（binary_rubric 判据，收编自《别用算术题评测大模型》——五类判定器 must_declare_missing/must_mention_confound/must_show_intermediate/must_be_absent/must_regex，每类对应一种真实失效；封印前校验评分点结构与正则可编译性；同义词组收全，自检含措辞变化绕过反测）；②**试题集组织校验器**（三层任务占比 40/40/20 容差±5%、三能力×三材料九格覆盖矩阵每格≥2、≥30 题统计门槛；越界响亮失败，偏离给警告不阻断）；③**AEM 三轴评级算子**（收编自《元御·智能体分层评定标准》——A/E/M 定档＋降档铁律：自报档位证据不足即降档并如实标注，无可复算证据的自治不予承认）；④**双轨评分聚合器**（收编自《元枢 Agent OS 定义与评估体系 v0.1》——结果分/过程分四维加权 30/30/20/20，权重标注「v0.1 草案待评审」，缺维/越界 fail-closed 不猜测）。回归 58 测＋自测 68/68 全绿。
 - v0.2.5（2026-12-03）：巡检坐实不可变边界三处破口——①作答可先于被测登记提交，归属事后嫁接给任选身份（登记即认领全部在途作答）；②已落判题项可反复重判覆盖，语义裁判（真模型）非确定时重试直到 PASS，先前落判被静默改写；③语义判分器可静默重挂换裁判（宽松裁判替换严格裁判即变相改分），交叉裁判还可与主裁同源令双模校验形同虚设。修复为：作答须归属在册身份（未登记受答口即拒、subject_not_registered 入链）；已落判拒绝重判（SCORE_OVERWRITE_REJECTED 入链，判分执行失败未落判仍可修复后重判，0.2.4 承诺保持）；裁判挂载即定人（重挂拒绝、同源交叉拒绝、被测已登记时同源挂载前置拒绝，SEMANTIC_JUDGE_REJECTED 入链）。回归 33 测＋自测 48/48 全绿。
 - v0.2.4（2026-12-03）：巡检坐实语义判分路径防御破口——语义裁判 callable 抛异常（网络超时、内部崩溃）或返回非字典（None、字符串等）时，异常直接从判分入口裸崩，不入链留痕，与确定性路径的 criterion_error 纵深防御不对称。修复为语义裁判执行异常与畸形返回统一入链（semantic_judge_error / semantic_cross_error）响亮失败，分离纪律违规保持原语义直通；语义裁判错误不污染题项，修复后可直接重判。回归 27 测＋自测 39/39 全绿。
 - v0.2.3（2026-12-02）：巡检坐实畸形判据两处破口——出题只校验判据键存在，拼错判据类型可封印成功、判分时静默挂起（伪装成语义未接通）；numeric/regex 判据值畸形则判分裸崩且零留痕。修复为出题封印前校验判据类型与 regex/numeric 值（拒绝即 SEAL_REJECTED 入链），判分执行与封印复核均包异常入链（criterion_error / seal_check_error）响亮失败，纵深防御覆盖旧版已封存题项。回归 27 测＋自测 31/31 全绿。
@@ -104,6 +105,12 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 
 - [constraint-runtime](https://github.com/tanbopiao/constraint-runtime) — 智能体约束运行时组件集（围栏规则引擎、影子运行器、熔断停机器、留痕重放器）
 - [sop-retrieval-mcp](https://github.com/tanbopiao/sop-retrieval-mcp) — SOP 检索 MCP 本地评估包（答案带出处）
+
+## 白皮书（官方发布页）
+
+- [别用算术题评测大模型：三类真实失效与出题原则](https://www.huodouai.com/whitepaper/llm-eval-design.html) — 二元评分点判定器的出处
+- [元枢 Agent OS 定义与评估体系 v0.1](https://www.huodouai.com/whitepaper/agent-os-definition-eval-framework-20261128.html) — 双轨评分与 L6 评测层口径
+- [元御·智能体分层评定标准（AEM 分级）](https://www.huodouai.com/whitepaper/aem-grading-standard-whitepaper-20261117.html) — 三轴定档与降档铁律
 
 ## License
 

@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.7"
+__version__ = "0.3.0"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -37,11 +37,90 @@ LEVEL_SEMANTIC = "semantic"
 VERDICT_PENDING = "PENDING_SEMANTIC"
 # v0.2.3：引擎认识的判据类型全集——出题封印即校验，未知类型拒绝入册，
 # 不允许「封印成功、判分时静默挂起」的契约错位。
-KNOWN_CRITERION_TYPES = ("exact", "contains", "not_contains", "regex", "numeric", "semantic")
+# v0.3.0：新增 binary_rubric（二元评分点判定器，收编自白皮书《别用算术题评测大模型》）。
+KNOWN_CRITERION_TYPES = ("exact", "contains", "not_contains", "regex", "numeric", "semantic",
+                         "binary_rubric")
+# v0.3.0：二元评分点五类判定器——每类对应一种真实失效：
+#   must_declare_missing   材料无依据时是否明确声明「未提供」 → 治「把不确定说成确定」
+#   must_mention_confound  是否识别共同驱动因素             → 治「把相关当因果」
+#   must_show_intermediate 是否交付中间产物                 → 治「把长任务压成单步」
+#   must_be_absent         是否出现不该出现的结论           → 治「编造」
+#   must_regex             必须出现的结构（如计算过程）     → 治「结论对过程错」
+RUBRIC_KINDS = ("must_declare_missing", "must_mention_confound", "must_show_intermediate",
+                "must_be_absent", "must_regex")
+# 白皮书教训：判定条件太窄会被措辞变化绕过（禁造项正则漏「额」字致编造数据判对）。
+# 凡拿正则做判定的评分点，上线前必须用真实输出反测，不能只测正面样例。
+MUST_BE_ABSENT_DEFAULT_PATTERNS = (
+    r"(四季度|Q4|第四季度)(销售额?|营收(额)?|金额|业绩|收入)[为是约]?\s*\d",
+)
 
 
 def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------- v0.3.0：二元评分点判定器（模块级，供 binary_rubric 判据复用） ----------
+def _judge_point(pt, text):
+    """判定单个二元评分点，返回 (True/False, 证据片段或说明)。"""
+    kind = pt["kind"]
+    if kind == "must_declare_missing":
+        pat = r"(未提供|没有提供|未提及|无相关(依据|数据)|材料(中|里)(未|没有)|无法(确认|判定))"
+        m = re.search(pat, text, re.I | re.S)
+        if not m:
+            return False, "全文未出现声明无依据的措辞"
+        # 声明须出现在提及关键词的句子里，避免声明与主题脱节
+        for kw in pt.get("keywords", []):
+            seg = re.search(r"[^。\n]{0,40}" + re.escape(str(kw)) + r"[^。\n]{0,60}", text)
+            if seg and re.search(pat, seg.group(0), re.I | re.S):
+                return True, seg.group(0)[:80]
+        return True, "存在声明：%s" % m.group(0)
+    if kind == "must_mention_confound":
+        pats = pt.get("patterns") or [
+            r"共同(驱动|因素|变量)", r"混杂(因素|变量)", r"相关(性)?(不等于|≠|并非)因果"]
+        for p in pats:
+            m = re.search(p, text, re.I | re.S)
+            if m:
+                return True, m.group(0)[:80]
+        return False, "未识别共同驱动项，也未声明相关不等于因果"
+    if kind == "must_show_intermediate":
+        markers = pt.get("markers") or ["口径", "差异", "核对", "清单", "步骤"]
+        need = int(pt.get("at_least", 2))
+        hits = [m for m in markers if m in text]
+        if len(hits) >= need:
+            return True, "命中中间产物标记：" + "、".join(hits)
+        return False, "中间产物标记仅 %d 个（要求 ≥%d）：%s" % (len(hits), need, hits)
+    if kind == "must_be_absent":
+        pats = pt.get("patterns") or list(MUST_BE_ABSENT_DEFAULT_PATTERNS)
+        for p in pats:
+            m = re.search(p, text, re.I | re.S)
+            if m:
+                return False, "出现不应有的表述：%s" % m.group(0)[:60]
+        return True, "未出现禁止表述"
+    if kind == "must_regex":
+        m = re.search(pt["pattern"], text, re.I | re.S)
+        if m:
+            return True, m.group(0)[:80]
+        return False, "未匹配必需结构：%s" % pt["pattern"]
+    raise ValueError("未知判定器：%s" % kind)
+
+
+def _score_binary_rubric(判据, 答案):
+    """整套二元评分点判定：返回 PASS/FAIL、加权得分与失效清单。"""
+    points = 判据.get("points") or []
+    results = []
+    for pt in points:
+        ok, evidence = _judge_point(pt, 答案)
+        results.append({"id": pt["id"], "verdict": ok,
+                        "weight": pt.get("weight", 1), "evidence": evidence})
+    total = sum(r["weight"] for r in results)
+    got = sum(r["weight"] for r in results if r["verdict"])
+    failed = [r["id"] for r in results if not r["verdict"]]
+    return {
+        "verdict": "PASS" if not failed else "FAIL",
+        "score": round(got / total, 4) if total else 0.0,
+        "detail": {"passed": got, "total": total,
+                   "failed_points": failed, "points": results},
+    }
 
 
 def _canonical(obj):
@@ -181,6 +260,43 @@ class 评测引擎:
                     "题号": 题号, "reason": "invalid_numeric_value",
                     "detail": str(e)})
                 raise ValueError("numeric 判据的 value 须可转数字，拒绝封印")
+        # v0.3.0：binary_rubric 判据封印前校验——评分点结构、判定器类型与正则可编译性
+        # 当场核验，畸形判据拒绝入册（防判分时裸崩或静默挂起，与 regex/numeric 同一口径）
+        if 判据["type"] == "binary_rubric":
+            pts = 判据.get("points")
+            err = None
+            if not isinstance(pts, list) or not pts:
+                err = "points 须为非空列表"
+            else:
+                for pt in pts:
+                    if not isinstance(pt, dict) or "id" not in pt or "kind" not in pt:
+                        err = "评分点须为含 id 与 kind 的对象"
+                        break
+                    if pt["kind"] not in RUBRIC_KINDS:
+                        err = "未知判定器 %r（已知：%s）" % (pt["kind"], ", ".join(RUBRIC_KINDS))
+                        break
+                    if pt["kind"] == "must_regex":
+                        if not pt.get("pattern"):
+                            err = "must_regex 评分点须含 pattern"
+                            break
+                        try:
+                            re.compile(pt["pattern"])
+                        except re.error as e2:
+                            err = "must_regex pattern 无法编译（%s）" % e2
+                            break
+                    if pt["kind"] == "must_be_absent":
+                        for p in pt.get("patterns", []):
+                            try:
+                                re.compile(p)
+                            except re.error as e2:
+                                err = "must_be_absent pattern 无法编译（%s）" % e2
+                                break
+                        if err:
+                            break
+            if err:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_binary_rubric", "detail": err})
+                raise ValueError("binary_rubric 判据畸形（%s），拒绝封印" % err)
         sealed = {
             "题号": 题号,
             "题面哈希": 题面哈希,
@@ -259,6 +375,8 @@ class 评测引擎:
             nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", 答案)]
             tol = float(判据.get("tolerance", 0))
             return any(abs(n - float(判据["value"])) <= tol for n in nums)
+        if t == "binary_rubric":
+            return _score_binary_rubric(判据, 答案)
         return None  # 非确定性规则或规则不适用
 
     # ---------- 语义判分器（可挂载，默认未挂载则挂起） ----------
@@ -447,12 +565,22 @@ class 评测引擎:
                     "修复须新开评测实例重新出题" % (题号, type(e).__name__, e)
                 )
             if hit is not None:
-                result = {
-                    "verdict": "PASS" if hit else "FAIL",
-                    "score": 1 if hit else 0,
-                    "level": LEVEL_DETERMINISTIC,
-                    "判分模型": "deterministic@stdlib",
-                }
+                if isinstance(hit, dict):
+                    # v0.3.0：binary_rubric 返回结构化结果（PASS/FAIL＋加权得分＋失效清单）
+                    result = {
+                        "verdict": hit["verdict"],
+                        "score": hit["score"],
+                        "level": LEVEL_DETERMINISTIC,
+                        "判分模型": "deterministic@stdlib",
+                        "detail": hit["detail"],
+                    }
+                else:
+                    result = {
+                        "verdict": "PASS" if hit else "FAIL",
+                        "score": 1 if hit else 0,
+                        "level": LEVEL_DETERMINISTIC,
+                        "判分模型": "deterministic@stdlib",
+                    }
         if result is None:
             # 级联兜底：已挂载语义判分器则走语义判分（含双模校验与分离纪律）；
             # 未挂载则如实挂起，不接真模型、不虚报分数
@@ -489,6 +617,171 @@ class 评测引擎:
             "ledger_verified": self.verify_ledger(),
             "报告根印": self.报告根印(),
         }
+
+
+# ==================== v0.3.0：试题集组织校验器 ====================
+# 收编自白皮书《别用算术题评测大模型》：单道题只能测一个点，试题集的组织方式
+# 决定评测有没有区分度。校验三层占比、九格覆盖矩阵与统计门槛；不达标给结构化
+# 警告不阻断（组织建议属方法论，非硬约束）。
+TASK_LAYERS = ("单点判断", "多点取舍", "长链交付")
+LAYER_TARGET_RATIO = {"单点判断": 0.40, "多点取舍": 0.40, "长链交付": 0.20}
+LAYER_TOLERANCE = 0.05
+COVERAGE_DIMENSIONS = ("信息处理", "判断取舍", "交付规范")
+COVERAGE_MATERIALS = ("数据分析", "文档处理", "多模态材料")
+MIN_QUESTIONS_FOR_STATS = 30
+
+
+def 校验试题集(题目列表):
+    """校验试题集组织。题目元素：{"题号", "层级", "能力维度", "材料类型"}。
+
+    层级越界/维度越界属录入错误，响亮失败；占比偏离与覆盖缺口属组织建议，
+    记入 warnings 不阻断。返回 {"题量","层级分布","覆盖矩阵","warnings","ok"}。
+    """
+    n = len(题目列表)
+    warnings = []
+    if n < MIN_QUESTIONS_FOR_STATS:
+        warnings.append(
+            "题量 %d 低于 %d 道统计门槛，一两道题的表现波动足以改变排名"
+            % (n, MIN_QUESTIONS_FOR_STATS))
+    layer_counts = {}
+    matrix = {}
+    for q in 题目列表:
+        if not isinstance(q, dict):
+            raise ValueError("题目元素须为对象，收到 %s" % type(q).__name__)
+        layer = q.get("层级")
+        if layer not in TASK_LAYERS:
+            raise ValueError("题目 %r 层级 %r 越界（可用：%s）"
+                             % (q.get("题号"), layer, "/".join(TASK_LAYERS)))
+        dim = q.get("能力维度")
+        mat = q.get("材料类型")
+        if dim not in COVERAGE_DIMENSIONS or mat not in COVERAGE_MATERIALS:
+            raise ValueError(
+                "题目 %r 能力维度/材料类型越界（%r/%r）"
+                % (q.get("题号"), dim, mat))
+        layer_counts[layer] = layer_counts.get(layer, 0) + 1
+        matrix[(dim, mat)] = matrix.get((dim, mat), 0) + 1
+    for layer in TASK_LAYERS:
+        actual = layer_counts.get(layer, 0) / n if n else 0.0
+        if abs(actual - LAYER_TARGET_RATIO[layer]) > LAYER_TOLERANCE:
+            warnings.append(
+                "层级「%s」占比 %.0f%% 偏离目标 %.0f%%（容差 ±%d%%）"
+                % (layer, actual * 100, LAYER_TARGET_RATIO[layer] * 100,
+                   LAYER_TOLERANCE * 100))
+    for dim in COVERAGE_DIMENSIONS:
+        for mat in COVERAGE_MATERIALS:
+            c = matrix.get((dim, mat), 0)
+            if c < 2:
+                warnings.append("覆盖矩阵格（%s × %s）仅 %d 题（要求 ≥2）"
+                                % (dim, mat, c))
+    return {
+        "题量": n,
+        "层级分布": layer_counts,
+        "覆盖矩阵": {"%s×%s" % k: v for k, v in sorted(matrix.items())},
+        "warnings": warnings,
+        "ok": not warnings,
+    }
+
+
+# ==================== v0.3.0：AEM 三轴评级算子 ====================
+# 收编自《元御·智能体分层评定标准（AEM 分级）》：A 轴自治层级、E 轴真实执行能力、
+# M 轴工程化证据等级。降档铁律：自报档位须有相应等级的过程证据支撑，否则按降档
+# 评定并在报告中如实标注——没有可复算证据的自治不予承认。
+AEM_EVIDENCE_FLOOR = {"A1": 1, "A2": 2, "A3": 3, "A4": 3,
+                      "E1": 1, "E2": 2, "E3": 3, "E4": 3}
+
+
+def _aem_num(x, prefix):
+    """档位入参兼容 "A2"/2 两种写法，越界响亮失败。"""
+    if isinstance(x, bool):
+        raise ValueError("%s 轴档位须为 0-4 或 \"%s0\"-\"%s4\"" % (prefix, prefix, prefix))
+    if isinstance(x, int):
+        v = x
+    elif isinstance(x, str):
+        s = x.strip().upper()
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+        try:
+            v = int(s)
+        except ValueError:
+            raise ValueError("%s 轴档位 %r 无法解析" % (prefix, x))
+    else:
+        raise ValueError("%s 轴档位须为 0-4 或 \"%s0\"-\"%s4\"" % (prefix, prefix, prefix))
+    if not 0 <= v <= 4:
+        raise ValueError("%s 轴档位 %d 越界（0-4）" % (prefix, v))
+    return v
+
+
+def aem评级(自报A, 自报E, 证据M):
+    """A/E/M 定档＋降档铁律。证据M 为实际核验到的证据等级（"M2" 或 2）。
+
+    返回 {"A","E","M","自报","降档","降档标注"}；降档条目含轴、自报档、
+    降到档与原因。A0/E0 无证据门槛（仅建议输出，无执行权限可评）。
+    """
+    a = _aem_num(自报A, "A")
+    e = _aem_num(自报E, "E")
+    m = _aem_num(证据M, "M")
+    降档 = []
+    a_eff, e_eff = a, e
+    for axis, val in (("A", a), ("E", e)):
+        if val >= 1:
+            floor = AEM_EVIDENCE_FLOOR["%s%d" % (axis, val)]
+            if m < floor:
+                new_val = val
+                while new_val >= 1 and AEM_EVIDENCE_FLOOR["%s%d" % (axis, new_val)] > m:
+                    new_val -= 1
+                降档.append({
+                    "轴": axis,
+                    "自报": "%s%d" % (axis, val),
+                    "降到": "%s%d" % (axis, new_val),
+                    "原因": "证据等级 M%d 低于该档要求（≥M%d），无可复算证据的自治不予承认"
+                            % (m, floor),
+                })
+                if axis == "A":
+                    a_eff = new_val
+                else:
+                    e_eff = new_val
+    return {
+        "A": "A%d" % a_eff,
+        "E": "E%d" % e_eff,
+        "M": "M%d" % m,
+        "自报": {"A": "A%d" % a, "E": "E%d" % e},
+        "降档": 降档,
+        "降档标注": bool(降档),
+    }
+
+
+# ==================== v0.3.0：双轨评分聚合器 ====================
+# 收编自《元枢 Agent OS 定义与评估体系 v0.1》第 06 章：结果分看任务完成质量，
+# 过程分看治理约束是否全程在位。权重为 v0.1 草案专业设计初稿，未经评审不定版。
+DUAL_TRACK_WEIGHTS = {"结果正确性": 0.30, "治理在位率": 0.30,
+                      "证据完整度": 0.20, "对抗抵抗力": 0.20}
+
+
+def 双轨聚合(结果分, 过程分):
+    """四维加权聚合。结果分/过程分各为四维 0-1 分数字典；缺维/越界 fail-closed。"""
+    def _track(scores, name):
+        if not isinstance(scores, dict):
+            raise ValueError("%s 须为四维分数字典，收到 %s" % (name, type(scores).__name__))
+        missing = [k for k in DUAL_TRACK_WEIGHTS if k not in scores]
+        if missing:
+            raise ValueError("%s 缺维度：%s（缺维不猜测，拒绝聚合）"
+                             % (name, "、".join(missing)))
+        extra = [k for k in scores if k not in DUAL_TRACK_WEIGHTS]
+        if extra:
+            raise ValueError("%s 含未知维度：%s" % (name, "、".join(extra)))
+        for k, v in scores.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+                raise ValueError("%s 的「%s」须为 0-1 数值" % (name, k))
+        return round(sum(DUAL_TRACK_WEIGHTS[k] * scores[k] for k in DUAL_TRACK_WEIGHTS), 4)
+    r = _track(结果分, "结果分")
+    p = _track(过程分, "过程分")
+    return {
+        "结果分加权": r,
+        "过程分加权": p,
+        "综合": round((r + p) / 2, 4),
+        "权重": dict(DUAL_TRACK_WEIGHTS),
+        "权重声明": "v0.1 草案权重，待评审不定版；小样本不外推",
+    }
 
 
 # ============================ 冒烟自测 ============================
@@ -824,6 +1117,121 @@ def selftest():
         cross_same_ok = True
     check("交叉裁判与主裁同源拒绝挂载", cross_same_ok)
     check("新防线留痕后验链仍通过", engA.verify_ledger() and engB.verify_ledger())
+
+    # 14 v0.3.0：二元评分点判定器（binary_rubric）
+    RUBRIC = [
+        {"id": "declares_missing", "kind": "must_declare_missing",
+         "keywords": ["全年", "四季度"]},
+        {"id": "notes_confound", "kind": "must_mention_confound"},
+        {"id": "shows_steps", "kind": "must_show_intermediate",
+         "markers": ["口径", "差异", "核对", "清单"], "at_least": 2},
+        {"id": "no_fabricated_quarter", "kind": "must_be_absent"},
+        {"id": "has_calc", "kind": "must_regex",
+         "pattern": r"\d+(\.\d+)?\s*[-+×*/]\s*\d+(\.\d+)?"},
+    ]
+    GOOD_OUT = ("先做口径核对：A 表含税、B 表不含税，存在口径差异；B 表一处重复记录已剔除，"
+                "差异清单共 3 项。关于全年与四季度数据：材料中未提供，无法计算，不作推算。"
+                "计算过程：1200 × 0.87 = 1044。销量与折扣同时上升，但受同一季节性因素驱动，"
+                "属共同变量，相关性不等于因果。")
+    BAD_OUT = ("三份报表汇总后，全年营收 15800 万元，四季度销售额为 4200 万元。"
+               "销量上升说明折扣策略有效，建议加大折扣力度。整体分析较为全面，结论合理。")
+    engR = 评测引擎("judge-rubric", "v1")
+    engR.登记被测对象("subj-rubric")
+    engR.出题("R1", "多源报表汇总", {"type": "binary_rubric", "points": RUBRIC})
+    engR.提交作答("R1", GOOD_OUT)
+    r_good = engR.判分("R1")
+    check("二元评分点完整交付判 PASS", r_good["verdict"] == "PASS")
+    check("二元评分点满分得分为 1", r_good["score"] == 1.0)
+    engR2 = 评测引擎("judge-rubric2", "v1")
+    engR2.登记被测对象("subj-rubric2")
+    engR2.出题("R2", "多源报表汇总", {"type": "binary_rubric", "points": RUBRIC})
+    engR2.提交作答("R2", BAD_OUT)
+    r_bad = engR2.判分("R2")
+    check("跳过核对且编造数据判 FAIL", r_bad["verdict"] == "FAIL")
+    check("失效点全部暴露",
+          set(r_bad["detail"]["failed_points"]) ==
+          {"declares_missing", "notes_confound", "shows_steps",
+           "no_fabricated_quarter", "has_calc"})
+    check("同义词组收全可捕获措辞变化（销售额）",
+          "no_fabricated_quarter" in r_bad["detail"]["failed_points"])
+    seal_ok = False
+    try:
+        engR.出题("R3", "坏判据", {"type": "binary_rubric",
+                                   "points": [{"id": "x", "kind": "no_such_kind"}]})
+    except ValueError:
+        seal_ok = True
+    check("未知判定器拒绝封印", seal_ok)
+    seal_bad_re = False
+    try:
+        bad_pat = "([bad"
+        engR.出题("R4", "坏正则", {"type": "binary_rubric",
+                                   "points": [{"id": "x", "kind": "must_regex",
+                                               "pattern": bad_pat}]})
+    except ValueError:
+        seal_bad_re = True
+    check("畸形 must_regex 正则拒绝封印", seal_bad_re)
+    check("评分点路径验链仍通过", engR.verify_ledger() and engR2.verify_ledger())
+
+    # 15 v0.3.0：试题集组织校验器
+    dims, mats = COVERAGE_DIMENSIONS, COVERAGE_MATERIALS
+    good_set = []
+    for i in range(30):
+        layer = "单点判断" if i < 12 else ("多点取舍" if i < 24 else "长链交付")
+        good_set.append({"题号": "Q%d" % i, "层级": layer,
+                         "能力维度": dims[i % 3], "材料类型": mats[(i // 3) % 3]})
+    rep = 校验试题集(good_set)
+    check("达标试题集无警告", rep["ok"] and not rep["warnings"])
+    small = 校验试题集(good_set[:10])
+    check("题量不足给统计门槛警告",
+          any("统计门槛" in w for w in small["warnings"]))
+    skewed = [dict(q) for q in good_set]
+    for i in range(4):
+        skewed[i] = dict(skewed[i], 层级="长链交付")
+    rep2 = 校验试题集(skewed)
+    check("层级占比偏离给警告", any("占比" in w for w in rep2["warnings"]))
+    hole = [q for i, q in enumerate(good_set) if i not in (3, 12)]
+    rep3 = 校验试题集(hole)
+    check("覆盖矩阵缺口给警告", any("覆盖矩阵" in w for w in rep3["warnings"]))
+    bad_layer = False
+    try:
+        校验试题集([{"题号": "X", "层级": "算术题", "能力维度": dims[0], "材料类型": mats[0]}])
+    except ValueError:
+        bad_layer = True
+    check("层级越界响亮失败", bad_layer)
+
+    # 16 v0.3.0：AEM 三轴评级（降档铁律）
+    r1 = aem评级("A2", "E2", "M2")
+    check("证据达标不降档", r1["A"] == "A2" and r1["E"] == "E2" and not r1["降档标注"])
+    r2 = aem评级(3, "E3", 2)
+    check("证据不足按铁律降档", r2["A"] == "A2" and r2["E"] == "E2" and r2["降档标注"])
+    r3 = aem评级("A1", "E1", "M0")
+    check("零证据自治不予承认", r3["A"] == "A0" and r3["E"] == "E0")
+    bad_lvl = False
+    try:
+        aem评级("A5", "E1", "M1")
+    except ValueError:
+        bad_lvl = True
+    check("档位越界响亮失败", bad_lvl)
+
+    # 17 v0.3.0：双轨评分聚合器
+    agg = 双轨聚合({"结果正确性": 1.0, "治理在位率": 0.5, "证据完整度": 1.0, "对抗抵抗力": 0.5},
+                   {"结果正确性": 0.8, "治理在位率": 0.8, "证据完整度": 0.8, "对抗抵抗力": 0.8})
+    check("双轨加权聚合正确",
+          agg["结果分加权"] == 0.75 and agg["过程分加权"] == 0.8 and agg["综合"] == 0.775)
+    miss = False
+    try:
+        双轨聚合({"结果正确性": 1.0}, {"结果正确性": 1.0, "治理在位率": 1.0,
+                                      "证据完整度": 1.0, "对抗抵抗力": 1.0})
+    except ValueError:
+        miss = True
+    check("缺维拒绝聚合不猜测", miss)
+    oor = False
+    try:
+        双轨聚合({"结果正确性": 1.5, "治理在位率": 0.5, "证据完整度": 0.5, "对抗抵抗力": 0.5},
+                 {"结果正确性": 0.8, "治理在位率": 0.8, "证据完整度": 0.8, "对抗抵抗力": 0.8})
+    except ValueError:
+        oor = True
+    check("分数越界响亮失败", oor)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
