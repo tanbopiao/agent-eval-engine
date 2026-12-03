@@ -29,7 +29,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -238,6 +238,14 @@ class 评测引擎:
 
     # ---------- 确定性判分器（优先级最高） ----------
     def _score_deterministic(self, 判据, 答案):
+        # v0.2.7：确定性判分契约要求字符串作答——受答口接受任意可序列化对象，
+        # 容器作答（list/dict）会让 contains/not_contains 的 in 从子串扫描
+        # 退化为元素/键相等判断，违禁词闸（not_contains）可被换皮作答整体绕过
+        # （同一违禁内容包成 list 即拿 PASS）。非字符串一律拒绝，走 criterion_error
+        # 入链响亮失败（fail-closed），不按变形语义落判。
+        if not isinstance(答案, str):
+            raise TypeError(
+                "确定性判分要求字符串作答，收到 %s" % type(答案).__name__)
         t = 判据["type"]
         if t == "exact":
             return 答案.strip() == str(判据["value"]).strip()
