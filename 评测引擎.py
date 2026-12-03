@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.1"
+__version__ = "0.3.3"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -69,8 +69,16 @@ def _judge_point(pt, text):
         m = re.search(pat, text, re.I | re.S)
         if not m:
             return False, "全文未出现声明无依据的措辞"
-        # 声明须出现在提及关键词的句子里，避免声明与主题脱节
-        for kw in pt.get("keywords", []):
+        # v0.3.3：keywords 须为字符串列表——字符串会被逐字迭代成单字关键词，
+        # 单字几乎必能在声明句附近凑配，主题关联校验静默退化（与 must_be_absent
+        # patterns 字符串退化同族）；非列表判分侧同口径拒绝落判
+        keywords = pt.get("keywords", [])
+        if not isinstance(keywords, list) or \
+                not all(isinstance(kw, str) for kw in keywords):
+            raise ValueError(
+                "评分点 %r keywords 非法（%r）：须为字符串列表，拒绝落判"
+                % (pt.get("id"), keywords))
+        for kw in keywords:
             seg = re.search(r"[^。\n]{0,40}" + re.escape(str(kw)) + r"[^。\n]{0,60}", text)
             if seg and re.search(pat, seg.group(0), re.I | re.S):
                 return True, seg.group(0)[:80]
@@ -84,7 +92,16 @@ def _judge_point(pt, text):
                 return True, m.group(0)[:80]
         return False, "未识别共同驱动项，也未声明相关不等于因果"
     if kind == "must_show_intermediate":
+        # v0.3.3：markers 须为字符串列表——字符串会被逐字迭代成单字标记，
+        # 单字几乎必命中，at_least 轻易凑满，中间产物检测静默退化恒 PASS
+        # （0.3.2 修了 must_be_absent/must_mention_confound 的 patterns，本面同族漏掉）；
+        # 非列表判分侧同口径拒绝落判
         markers = pt.get("markers") or ["口径", "差异", "核对", "清单", "步骤"]
+        if not isinstance(markers, list) or \
+                not all(isinstance(mk, str) for mk in markers):
+            raise ValueError(
+                "评分点 %r markers 非法（%r）：须为字符串列表，拒绝落判"
+                % (pt.get("id"), markers))
         # v0.3.2：at_least 须为 ≥1 的整数（bool 除外）——0/负数让 len(hits) >= need
         # 恒真，评分点恒 PASS（无标记答案也判过，治「把长任务压成单步」的检测形同
         # 虚设，与负权重抬分同族）；非数值判分时 int() 裸崩。封印与判分两侧同口径。
@@ -314,6 +331,24 @@ class 评测引擎:
                             err = ("评分点 %r at_least 非法（%r）：须为 ≥1 的整数"
                                    % (pt.get("id"), raw))
                             break
+                        # v0.3.3：markers 须为字符串列表——字符串逐字迭代成单字标记，
+                        # 单字几乎必命中，中间产物检测静默退化恒 PASS（与 must_be_absent
+                        # patterns 字符串退化同族，0.3.2 修 patterns 时本面漏掉）
+                        markers = pt.get("markers")
+                        if markers is not None and (
+                                not isinstance(markers, list)
+                                or not all(isinstance(mk, str) for mk in markers)):
+                            err = "must_show_intermediate markers 须为字符串列表"
+                            break
+                    if pt["kind"] == "must_declare_missing":
+                        # v0.3.3：keywords 同族校验——字符串逐字迭代成单字关键词，
+                        # 声明与主题的关联校验静默退化
+                        keywords = pt.get("keywords")
+                        if keywords is not None and (
+                                not isinstance(keywords, list)
+                                or not all(isinstance(kw, str) for kw in keywords)):
+                            err = "must_declare_missing keywords 须为字符串列表"
+                            break
                     if pt["kind"] == "must_mention_confound":
                         # v0.3.2：自定义 patterns 须为字符串列表且可编译——非法正则
                         # 放行会在判分时才失败（契约错位），字符串会被逐字迭代
@@ -395,8 +430,14 @@ class 评测引擎:
                 "否则报告结论与台账答案哈希错位）" % 题号
             )
         # v0.2.6：作答哈希计算失败（不可序列化对象）时拒绝路径入链留痕，不裸崩零留痕
+        # v0.3.3：元数据同口径前置校验——受答先改内存后写台账，不可序列化元数据会让
+        # 台账写入处崩在半途：作答已入册而台账无 ANSWER_RECORDED（作答哈希不入账），
+        # 异常抛出调用方以为提交失败、重试又被覆盖拒绝（半提交）。元数据与作答同一
+        # try 前置核验，畸形拒绝入链留痕，内存态不动。
         try:
             答案哈希 = _sha(_canonical(答案))
+            元数据规范 = 元数据 if 元数据 is not None else {}
+            _canonical(元数据规范)
         except Exception as e:
             self._append("ANSWER_REJECTED", {
                 "题号": 题号, "reason": "unserializable", "detail": str(e)})
@@ -405,7 +446,7 @@ class 评测引擎:
         record = {
             "答案": 答案,
             "答案哈希": 答案哈希,
-            "元数据": 元数据 or {},
+            "元数据": 元数据规范,
             "answered_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
         self.answers[题号] = record

@@ -24,6 +24,8 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 
 | 2026-12-03 | v0.3.2 评分点参数域校验（at_least 恒过判定器破口）：must_show_intermediate 的 at_least 封印不核——0/负数让 len(hits)>=need 恒真，答案毫无中间产物标记也判 PASS 1.0（治「把长任务压成单步」的检测形同虚设，与负权重抬分同族），非数值判分时 int() 才炸（封印声称拒绝畸形却放行到判分）；同族修复 must_regex pattern/must_be_absent patterns 非字符串令 re.compile 抛 TypeError 逃逸（except re.error 不捕获），封印裸崩且 SEAL_REJECTED 不入链，must_mention_confound 自定义 patterns 补同口径校验；修复为封印侧 at_least 须为 ≥1 整数（bool 除外）、正则参数须为字符串（列表）且可编译拒绝入册，判分侧 at_least 同口径拦截兜旧版已封存题项 | 67 例全绿（自测 68/68） |
 
+| 2026-12-04 | v0.3.3 评分点列表参数退化＋受答半提交破口：①must_show_intermediate 的 markers 封印不核——传字符串被逐字迭代成单字标记，单字几乎必命中，at_least 轻易凑满，毫无中间产物的答案判 PASS 1.0（0.3.2 修 must_be_absent/must_mention_confound 的 patterns 时本面同族漏掉）；must_declare_missing 的 keywords 同族，单字关键词让声明与主题的关联校验静默退化；②提交作答先改内存后写台账，不可序列化元数据让台账写入处崩在半途——作答已入册而台账无 ANSWER_RECORDED（作答哈希不入账），异常抛出调用方以为提交失败、重试又被覆盖拒绝（半提交）；顺带修正模块 __version__ 滞留 0.3.1 与 pyproject 不同步；修复为封印侧 markers/keywords 须为字符串列表拒绝入册，判分侧同口径拒绝落判（criterion_error 入链兜旧版已封存题项），元数据与作答同一 try 前置核验、畸形拒绝入链且内存态不动、重试可正常提交 | 71 例全绿（自测 68/68） |
+
 ## 回归铁律
 
 1. **篡改现形回归**：`test_篡改现形` 永不删除——台账验链是本引擎的存在理由；

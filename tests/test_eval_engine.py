@@ -689,6 +689,83 @@ class 评分点参数域校验回归(unittest.TestCase):
         self.assertEqual(r["score"], 1.0)
 
 
+class 评分点列表参数与受答原子性回归(unittest.TestCase):
+    """v0.3.3：markers/keywords 字符串逐字迭代退化＋受答半提交破口——
+    markers 传字符串被逐字迭代成单字标记，单字几乎必命中，中间产物检测
+    静默退化恒 PASS（0.3.2 修 patterns 时本面漏掉）；keywords 同族。
+    不可序列化元数据让受答先改内存后写台账，崩在半途：作答已入册而
+    台账无 ANSWER_RECORDED，异常后重试被拒（半提交）。"""
+
+    def test_markers与keywords字符串拒绝封印(self):
+        for crit in (
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_show_intermediate",
+                 "markers": "的了是", "at_least": 2}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_show_intermediate",
+                 "markers": [123], "at_least": 2}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_declare_missing",
+                 "keywords": "数据"}]},
+            {"type": "binary_rubric", "points": [
+                {"id": "p1", "kind": "must_declare_missing",
+                 "keywords": {"数据": 1}}]},
+        ):
+            eng = _make_engine()
+            with self.assertRaises(ValueError):
+                eng.出题("Q1", "坏列表参数", crit)
+            rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+            self.assertEqual(rej["payload"]["reason"], "invalid_binary_rubric")
+
+    def test_旧版已封存字符串markers判分响亮失败入链(self):
+        # 纵深防御：绕过封印校验直接注入字符串 markers（模拟旧版已封存题项），
+        # 判分侧拦截走 criterion_error 入链，不产出恒 PASS 分数
+        eng = _make_engine()
+        from 评测引擎 import _canonical, _sha
+        crit = {"type": "binary_rubric", "points": [
+            {"id": "p1", "kind": "must_show_intermediate",
+             "markers": "的了", "at_least": 2, "weight": 1}]}
+        eng.questions["Q2"] = {
+            "题面": "旧题",
+            "判据": crit,
+            "封印": {"题号": "Q2", "题面哈希": _sha(_canonical("旧题")),
+                     "判据哈希": _sha(_canonical(crit)), "判据类型": "binary_rubric",
+                     "sealed_at": "2026-12-04T00:00:00+08:00"},
+        }
+        eng.提交作答("Q2", "我认为最终的结果已经确定了，答案就是四十二。")
+        with self.assertRaises(ValueError):
+            eng.判分("Q2")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_不可序列化元数据拒绝受答且不留半提交(self):
+        eng = _make_engine()
+        eng.出题("Q3", "题面", {"type": "exact", "value": "a"})
+        with self.assertRaises(ValueError):
+            eng.提交作答("Q3", "a", 元数据={"note": object()})
+        # 拒绝后内存态不动：无作答入册，重试可正常提交
+        self.assertNotIn("Q3", eng.answers)
+        rej = [e for e in eng.ledger if e["kind"] == "ANSWER_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "unserializable")
+        h = eng.提交作答("Q3", "a", 元数据={"note": "ok"})
+        self.assertTrue(h)
+        rec = [e for e in eng.ledger if e["kind"] == "ANSWER_RECORDED"][-1]
+        self.assertEqual(rec["payload"]["题号"], "Q3")
+
+    def test_合法markers与keywords判分不受影响(self):
+        eng = _make_engine()
+        eng.出题("Q4", "好列表参数",
+                 {"type": "binary_rubric", "points": [
+                     {"id": "p1", "kind": "must_show_intermediate",
+                      "markers": ["口径", "核对"], "at_least": 2, "weight": 1},
+                     {"id": "p2", "kind": "must_declare_missing",
+                      "keywords": ["销售额"], "weight": 1}]})
+        eng.提交作答("Q4", "核对口径后确认：材料未提供销售额数据。")
+        r = eng.判分("Q4")
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["score"], 1.0)
+
+
 class 试题集组织校验回归(unittest.TestCase):
     """v0.3.0：三层占比、九格覆盖矩阵、统计门槛。"""
 
