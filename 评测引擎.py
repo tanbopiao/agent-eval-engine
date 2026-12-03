@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -243,6 +243,16 @@ class 评测引擎:
                 "被测对象已登记（%s），拒绝静默更换（作答归属与分离纪律依赖身份不变；"
                 "重评须新开评测实例）" % self.subject
             )
+        # v0.3.4：登记身份与已挂载语义裁判同源即拒——挂载在先时挂载口核不到
+        # 后登记的被测对象，分离纪律须双向闭环（否则判分运行时才现形）
+        if self.semantic_judge is not None \
+                and subject_id == self.semantic_judge["judge_id"]:
+            self._append("SEMANTIC_JUDGE_REJECTED", {
+                "reason": "register_same_as_judge", "judge_id": subject_id})
+            raise 判分分离违规(
+                "被测对象标识（%s）与已挂载语义裁判同源，拒绝登记（分离纪律双向闭环）"
+                % subject_id
+            )
         self.subject = subject_id
         self._append("SUBJECT_REGISTERED", {"subject": subject_id})
         return subject_id
@@ -295,13 +305,38 @@ class 评测引擎:
                     "题号": 题号, "reason": "invalid_regex", "detail": str(e)})
                 raise ValueError("regex 判据的 pattern 无法编译（%s），拒绝封印" % e)
         if 判据["type"] == "numeric":
+            # v0.3.4：有限性与容差契约同口径校验——float("nan")/1e999(inf) 可转数字
+            # 但判分时 abs(n-nan)<=tol 恒 False、负容差同理恒 False，正确答案被静默
+            # 判 FAIL 零留痕（与 0.3.1 NaN 权重同族：封印校验声称范围没补齐）；
+            # tolerance 此前完全未校验，一并纳入封印契约。
             try:
-                float(判据["value"])
+                num_val = float(判据["value"])
             except (KeyError, TypeError, ValueError) as e:
                 self._append("SEAL_REJECTED", {
                     "题号": 题号, "reason": "invalid_numeric_value",
                     "detail": str(e)})
                 raise ValueError("numeric 判据的 value 须可转数字，拒绝封印")
+            if not math.isfinite(num_val):
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_numeric_value",
+                    "detail": "value=%r 非有限数值" % 判据["value"]})
+                raise ValueError(
+                    "numeric 判据的 value 须为有限数值（NaN/Infinity 判分恒 FAIL，拒绝封印）")
+            raw_tol = 判据.get("tolerance", 0)
+            try:
+                tol_val = float(raw_tol)
+            except (TypeError, ValueError) as e:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_numeric_tolerance",
+                    "detail": str(e)})
+                raise ValueError("numeric 判据的 tolerance 须可转数字，拒绝封印")
+            if not math.isfinite(tol_val) or tol_val < 0:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_numeric_tolerance",
+                    "detail": "tolerance=%r 非法（须为非负有限数值）" % raw_tol})
+                raise ValueError(
+                    "numeric 判据的 tolerance 须为非负有限数值"
+                    "（负容差/NaN 容差判分恒 FAIL，拒绝封印）")
         # v0.3.0：binary_rubric 判据封印前校验——评分点结构、判定器类型与正则可编译性
         # 当场核验，畸形判据拒绝入册（防判分时裸崩或静默挂起，与 regex/numeric 同一口径）
         if 判据["type"] == "binary_rubric":
@@ -476,9 +511,18 @@ class 评测引擎:
         if t == "regex":
             return re.search(判据["pattern"], 答案) is not None
         if t == "numeric":
-            nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", 答案)]
+            # v0.3.4：判分侧同口径校验（兜旧版已封存题项）——NaN/Infinity value、
+            # 负数/NaN tolerance 一律拒绝落判，走 criterion_error 入链响亮失败，
+            # 不静默恒 FAIL
+            num_value = float(判据["value"])
             tol = float(判据.get("tolerance", 0))
-            return any(abs(n - float(判据["value"])) <= tol for n in nums)
+            if not math.isfinite(num_value) or not math.isfinite(tol) or tol < 0:
+                raise ValueError(
+                    "numeric 判据畸形（value=%r tolerance=%r）："
+                    "value 须为有限数值，tolerance 须为非负有限数值，拒绝落判"
+                    % (判据["value"], 判据.get("tolerance", 0)))
+            nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", 答案)]
+            return any(abs(n - num_value) <= tol for n in nums)
         if t == "binary_rubric":
             return _score_binary_rubric(判据, 答案)
         return None  # 非确定性规则或规则不适用
@@ -520,6 +564,16 @@ class 评测引擎:
                 raise ValueError(
                     "交叉裁判与主裁判同源（%s），双模校验失去独立性，拒绝挂载" % judge_id
                 )
+            # v0.3.4：交叉裁判与被测对象同源挂载即拒——此前只在判分运行时拦截，
+            # 且拒绝路径不入链；分离纪律与主裁判同口径（挂载即定人）。
+            if self.subject is not None and cross_check["judge_id"] == self.subject:
+                self._append("SEMANTIC_JUDGE_REJECTED", {
+                    "reason": "cross_same_as_subject",
+                    "judge_id": cross_check["judge_id"]})
+                raise 判分分离违规(
+                    "交叉裁判（%s）与被测对象同源，双模校验失去独立性，拒绝挂载"
+                    % cross_check["judge_id"]
+                )
         self.semantic_judge = {
             "callable": judge_callable,
             "judge_id": judge_id,
@@ -535,6 +589,10 @@ class 评测引擎:
     def _run_semantic(self, 题号, 题面, 答案, 判据):
         cfg = self.semantic_judge
         if cfg["judge_id"] == self.subject:
+            # v0.3.4：拒绝路径入链留痕（与 try 内分离违规同口径）
+            self._append("GRADING_REJECTED", {
+                "题号": 题号, "reason": "separation_violation",
+                "detail": "语义裁判（%s）与被测对象同源" % cfg["judge_id"]})
             raise 判分分离违规(
                 "语义裁判（%s）与被测对象同源，拒绝判分" % cfg["judge_id"]
             )
@@ -577,7 +635,11 @@ class 评测引擎:
                 entry.update({"verdict": primary["verdict"],
                               "score": 1 if primary["verdict"] == "PASS" else 0})
             return entry
-        except 判分分离违规:
+        except 判分分离违规 as e:
+            # v0.3.4：分离违规拒绝路径入链留痕（此前静默重抛，台账无任何痕迹，
+            # 与「拒绝路径不入审计链」破口族同口径）；违规本身仍响亮重抛
+            self._append("GRADING_REJECTED", {
+                "题号": 题号, "reason": "separation_violation", "detail": str(e)})
             raise
         except Exception as e:
             # v0.2.4：语义裁判执行异常（网络超时、内部崩溃）或返回畸形时，

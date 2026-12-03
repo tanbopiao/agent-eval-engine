@@ -108,16 +108,14 @@ class 分离纪律回归(unittest.TestCase):
             eng.挂载语义判分器(
                 lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
                 "spy-subject", "v1")
-        # 挂载先于登记时，判分入口防线保持
+        # v0.3.4：挂载先于登记时，登记口双向闭环同源即拒（fail-earlier，
+        # 此前要等到判分运行时才现形；运行时防线由分离违规入链用例兜底）
         eng2 = 评测引擎("judge-main", "v1")
         eng2.挂载语义判分器(
             lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
             "spy-subject", "v1")
-        eng2.登记被测对象("spy-subject")
-        eng2.出题("S1", "开放题", {"type": "semantic"})
-        eng2.提交作答("S1", "作答")
         with self.assertRaises(判分分离违规):
-            eng2.判分("S1")
+            eng2.登记被测对象("spy-subject")
 
 
 class 语义挂起回归(unittest.TestCase):
@@ -850,3 +848,109 @@ class 双轨聚合回归(unittest.TestCase):
         bad = dict(self.FULL, 结果正确性=1.5)
         with self.assertRaises(ValueError):
             _core.双轨聚合(bad, dict(self.FULL))
+
+
+class numeric判据有限性与容差回归(unittest.TestCase):
+    """v0.3.4：numeric 判据封印只核「可转数字」不核有限性，tolerance 完全未校验——
+    NaN/Infinity value 与负数/NaN tolerance 封印入册后判分恒 FAIL 零留痕，
+    正确答案被畸形判据冤枉扣分（与 0.3.1 NaN 权重同族：封印校验声称范围没补齐）。"""
+
+    def test_NaN与Infinity判据拒绝封印(self):
+        eng = _make_engine()
+        for bad in ({"type": "numeric", "value": "nan"},
+                    {"type": "numeric", "value": 1e999},
+                    {"type": "numeric", "value": float("inf")}):
+            with self.assertRaises(ValueError):
+                eng.出题("Q1", "题面", bad)
+
+    def test_负容差与NaN容差拒绝封印(self):
+        eng = _make_engine()
+        for bad in ({"type": "numeric", "value": "5", "tolerance": -1},
+                    {"type": "numeric", "value": "5", "tolerance": "nan"},
+                    {"type": "numeric", "value": "5", "tolerance": "abc"}):
+            with self.assertRaises(ValueError):
+                eng.出题("Q2", "题面", bad)
+
+    def test_封印拒绝路径入链(self):
+        eng = _make_engine()
+        try:
+            eng.出题("Q1", "题面", {"type": "numeric", "value": "nan"})
+        except ValueError:
+            pass
+        kinds = [e["kind"] for e in eng.ledger]
+        self.assertIn("SEAL_REJECTED", kinds)
+
+    def test_旧版已封存畸形numeric判分响亮失败入链(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "numeric", "value": "5"})
+        # 模拟旧版已封存题项被注入畸形 tolerance（绕过封印校验的存量面）：
+        # 同步更新封印哈希，让封印复核通过、直达判分侧同口径闸
+        eng.questions["Q1"]["判据"]["tolerance"] = -1
+        eng.questions["Q1"]["封印"]["判据哈希"] = _core._sha(
+            _core._canonical(eng.questions["Q1"]["判据"]))
+        eng.提交作答("Q1", "答案是 5")
+        with self.assertRaises(ValueError):
+            eng.判分("Q1")
+        reasons = [e["payload"].get("reason") for e in eng.ledger
+                   if e["kind"] == "GRADING_REJECTED"]
+        self.assertIn("criterion_error", reasons)
+
+    def test_合法numeric判分不受影响(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "numeric", "value": "5", "tolerance": 0.5})
+        eng.提交作答("Q1", "答案是 5")
+        r = eng.判分("Q1")
+        self.assertEqual((r["verdict"], r["score"]), ("PASS", 1))
+
+
+class 交叉裁判分离纪律回归(unittest.TestCase):
+    """v0.3.4：交叉裁判与被测对象同源挂载即拒（此前仅运行时拦截且拒绝不入链）；
+    分离违规拒绝路径一律入链留痕。"""
+
+    @staticmethod
+    def _judge(verdict="PASS"):
+        return lambda t, a, c: {"verdict": verdict, "rationale": "x"}
+
+    def test_交叉裁判与被测同源拒绝挂载且入链(self):
+        eng = _make_engine()  # subject=subject-A
+        with self.assertRaises(判分分离违规):
+            eng.挂载语义判分器(
+                self._judge(), "主裁X", "1.0",
+                cross_check={"callable": self._judge(), "judge_id": "subject-A",
+                             "version": "1.0"})
+        reasons = [e["payload"].get("reason") for e in eng.ledger
+                   if e["kind"] == "SEMANTIC_JUDGE_REJECTED"]
+        self.assertIn("cross_same_as_subject", reasons)
+
+    def test_运行时分离违规拒绝入链(self):
+        eng = _make_engine(subject="被测B")
+        eng.挂载语义判分器(self._judge(), "主裁X", "1.0")
+        # 模拟存量内存态：裁判配置被换成与被测同源（绕过挂载口校验的旧版实例）
+        eng.semantic_judge["judge_id"] = "被测B"
+        eng.出题("Q1", "题面", {"type": "semantic"})
+        eng.提交作答("Q1", "答案")
+        with self.assertRaises(判分分离违规):
+            eng.判分("Q1")
+        reasons = [e["payload"].get("reason") for e in eng.ledger
+                   if e["kind"] == "GRADING_REJECTED"]
+        self.assertIn("separation_violation", reasons)
+
+    def test_登记身份与已挂载裁判同源拒绝(self):
+        eng = 评测引擎("裁判A", "1.0", "回归测试")
+        eng.挂载语义判分器(self._judge(), "被测B", "1.0")
+        with self.assertRaises(判分分离违规):
+            eng.登记被测对象("被测B")
+        reasons = [e["payload"].get("reason") for e in eng.ledger
+                   if e["kind"] == "SEMANTIC_JUDGE_REJECTED"]
+        self.assertIn("register_same_as_judge", reasons)
+
+    def test_合法交叉裁判挂载判分不受影响(self):
+        eng = _make_engine()
+        eng.挂载语义判分器(
+            self._judge("PASS"), "主裁X", "1.0",
+            cross_check={"callable": self._judge("PASS"), "judge_id": "交叉Y",
+                         "version": "1.0"})
+        eng.出题("Q1", "题面", {"type": "semantic"})
+        eng.提交作答("Q1", "答案")
+        r = eng.判分("Q1")
+        self.assertEqual((r["verdict"], r["score"]), ("PASS", 1))

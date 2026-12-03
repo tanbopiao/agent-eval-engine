@@ -32,3 +32,5 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 2. **分离纪律回归**：同源拒判、未登记拒判两例永不放宽——判分可复算性优先；
 3. **不虚报回归**：PENDING_SEMANTIC 与 UNCERTAIN 两例锁定「不猜分」行为；
 4. 新增行为先加回归用例再改实现（红→绿）。
+
+| 2026-12-04 | v0.3.4 numeric 判据有限性与容差契约＋分离纪律双向闭环破口：①numeric 判据封印只核「可转数字」不核有限性——float("nan")/1e999(inf) 通过封印入册，判分时 abs(n-nan)<=tol 恒 False，正确答案被静默判 FAIL 零留痕（与 0.3.1 NaN 权重同族：封印校验声称范围没补齐）；tolerance 此前完全未校验，负容差/NaN 容差同样恒 FAIL；②交叉裁判与被测对象同源仅判分运行时拦截且拒绝路径不入链（静默重抛，台账无痕迹），挂载先于登记时登记口不核与已挂载裁判同源；修复为封印侧 value 须有限、tolerance 须为非负有限数值拒绝入册，判分侧同口径拦截兜旧版已封存题项（criterion_error 入链），交叉裁判同源挂载即拒（cross_same_as_subject 入链）、登记口与已挂载裁判同源即拒（register_same_as_judge 入链）、分离违规拒绝路径一律 GRADING_REJECTED 入链留痕 | 80 例全绿（自测 68/68＋demo 端到端） |
