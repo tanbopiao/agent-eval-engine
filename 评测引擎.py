@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.6"
+__version__ = "0.3.7"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -163,6 +163,20 @@ def _valid_weight(w):
         and math.isfinite(w) and w > 0
 
 
+def _valid_identifier(value):
+    """v0.3.7：标识通道契约——题号/被测对象标识/裁判身份须为字符串。
+
+    破口机理（标识字段无任何契约）：不可哈希题号（list/dict/set）让出题/受答/
+    判分入口的成员测试裸崩 TypeError 零留痕；可哈希但不可序列化的题号（自定义
+    对象）让出题半提交——题项已入册而 QUESTION_SEALED 未入链，且后续所有携带
+    该题号的拒绝路径在台账写入处二次裸崩，审计链与内存态永久错位；被测对象/
+    裁判身份同族（登记/挂载半提交、换名/重挂拒绝路径二次崩）；混合类型题号
+    （"A" 与 1）让报告摘要 sorted 裸崩。统一收口为字符串契约后全部消除，
+    且与全部既有合法用法（字符串题号）兼容。
+    """
+    return isinstance(value, str)
+
+
 def _score_binary_rubric(判据, 答案):
     """整套二元评分点判定：返回 PASS/FAIL、加权得分与失效清单。"""
     points = 判据.get("points")
@@ -222,6 +236,15 @@ class 评测引擎:
     def __init__(self, judge_name, judge_version, judge_note=""):
         if not judge_name or not judge_version:
             raise ValueError("判分模型须登记名称与版本（分离纪律：裁判身份必须显式在册）")
+        # v0.3.7：裁判身份同属标识通道——非字符串名称/版本会让分离纪律的同源比较
+        # 失真，不可序列化备注会让 ENGINE_INIT 台账写入在构造器内裸崩；建场即拒。
+        if not _valid_identifier(judge_name) or not _valid_identifier(judge_version):
+            raise ValueError("判分模型名称与版本须为字符串（标识通道契约），拒绝建场")
+        try:
+            _canonical(judge_note)
+        except Exception:
+            raise ValueError("判分模型备注无法规范化序列化（%s），拒绝建场"
+                             % type(judge_note).__name__)
         self.judge = {
             "name": judge_name,
             "version": judge_version,
@@ -267,6 +290,15 @@ class 评测引擎:
 
     # ---------- 参赛登记 ----------
     def 登记被测对象(self, subject_id):
+        # v0.3.7：标识通道契约——不可序列化被测对象会让登记半提交（内存定人而
+        # SUBJECT_REGISTERED 未入链），换名拒绝路径携带同一对象也会在台账写入处
+        # 二次崩；契约前置，畸形拒绝入链留痕（repr 承载，保证可序列化）。
+        if not _valid_identifier(subject_id):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "被测对象", "identifier": repr(subject_id)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError(
+                "被测对象标识 %r 须为字符串（标识通道契约），拒绝登记" % (subject_id,))
         if self.subject is not None:
             # v0.2.2：拒绝静默更换被测对象——中途换名会把先前作答记到新身份名下，
             # 且先以裁判同名登记再改名可绕过分离纪律；重评须新开评测实例
@@ -303,6 +335,14 @@ class 评测引擎:
 
     # ---------- 出题（封印） ----------
     def 出题(self, 题号, 题面, 判据):
+        # v0.3.7：标识通道契约——不可哈希题号在成员测试处裸崩零留痕，不可序列化
+        # 题号会在入册后半提交（QUESTION_SEALED 未入链）且拒绝路径二次崩；
+        # 契约前置，畸形拒绝入链留痕，内存态不动。
+        if not _valid_identifier(题号):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "题号", "identifier": repr(题号)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError("题号 %r 须为字符串（标识通道契约），拒绝封印" % (题号,))
         if 题号 in self.questions:
             self._append("SEAL_REJECTED", {"题号": 题号, "reason": "duplicate"})
             raise ValueError("题号 %s 重复出题" % 题号)
@@ -509,6 +549,13 @@ class 评测引擎:
 
     # ---------- 受控作答 ----------
     def 提交作答(self, 题号, 答案, 元数据=None):
+        # v0.3.7：标识通道契约（与出题同口径）——畸形题号在成员测试处裸崩零留痕，
+        # 契约前置，拒绝路径入链留痕。
+        if not _valid_identifier(题号):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "题号", "identifier": repr(题号)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError("题号 %r 须为字符串（标识通道契约），拒绝受答" % (题号,))
         if 题号 not in self.questions:
             self._append("ANSWER_REJECTED", {"题号": 题号, "reason": "not_sealed"})
             raise 题项不存在("题号 %s 未出题" % 题号)
@@ -617,6 +664,15 @@ class 评测引擎:
         """
         if not callable(judge_callable):
             raise ValueError("语义判分器必须是可调用对象")
+        # v0.3.7：标识通道契约——不可序列化裁判身份会让挂载半提交（内存定人而
+        # SEMANTIC_JUDGE_MOUNTED 未入链），重挂拒绝路径携带同一身份也会在台账
+        # 写入处二次崩；主裁与交叉裁同口径，契约前置。
+        if not _valid_identifier(judge_id):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "裁判身份", "identifier": repr(judge_id)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError(
+                "语义裁判标识 %r 须为字符串（标识通道契约），拒绝挂载" % (judge_id,))
         # v0.2.5：挂载即定人——拒绝静默重挂换裁判（中途换裁判会让先前落判与
         # 后续落判不可比，宽松裁判替换严格裁判即变相改分）；交叉裁判与主裁
         # 同源时双模校验失去独立性，一并拒绝。
@@ -637,6 +693,16 @@ class 评测引擎:
                     not callable(cross_check.get("callable")) or \
                     not cross_check.get("judge_id"):
                 raise ValueError("cross_check 须为含 callable 与 judge_id 的对象")
+            # v0.3.7：交叉裁身份同属标识通道（与主裁同口径）——交叉裁身份会随
+            # SEMANTIC_JUDGE_MOUNTED 入链，畸形身份同样制造半提交与拒绝路径二次崩。
+            if not _valid_identifier(cross_check["judge_id"]):
+                self._append("IDENTIFIER_REJECTED", {
+                    "channel": "裁判身份",
+                    "identifier": repr(cross_check["judge_id"])[:200],
+                    "reason": "invalid_identifier"})
+                raise ValueError(
+                    "交叉裁判标识 %r 须为字符串（标识通道契约），拒绝挂载"
+                    % (cross_check["judge_id"],))
             if cross_check["judge_id"] == judge_id:
                 self._append("SEMANTIC_JUDGE_REJECTED", {
                     "reason": "cross_same_as_primary", "judge_id": judge_id})
@@ -738,6 +804,13 @@ class 评测引擎:
     # ---------- 判分（级联） ----------
     def 判分(self, 题号):
         self._check_separation()
+        # v0.3.7：标识通道契约（与出题/受答同口径）——畸形题号在成员测试处
+        # 裸崩零留痕，契约前置，拒绝路径入链留痕。
+        if not _valid_identifier(题号):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "题号", "identifier": repr(题号)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError("题号 %r 须为字符串（标识通道契约），拒绝判分" % (题号,))
         if 题号 not in self.questions:
             self._append("GRADING_REJECTED", {"题号": 题号, "reason": "not_sealed"})
             raise 题项不存在("题号 %s 未出题" % 题号)
@@ -1520,6 +1593,61 @@ def selftest():
     except ValueError:
         legacy_ok = True
     check("判分侧兜旧版缺 value 拒绝落判", legacy_ok)
+
+    # 19 v0.3.7：标识通道契约——题号/被测对象/裁判身份须为字符串，畸形标识
+    # 响亮拒绝＋IDENTIFIER_REJECTED 入链留痕，不裸崩零留痕、不半提交
+    engI = 评测引擎("judge-id", "v1")
+    engI.登记被测对象("subj-id")
+    n0 = len(engI.ledger)
+    for name, fn in (
+        ("出题拒绝 list 题号", lambda: engI.出题(["T"], "题", {"type": "exact", "value": "a"})),
+        ("受答拒绝 dict 题号", lambda: engI.提交作答({"a": 1}, "答")),
+        ("判分拒绝 set 题号", lambda: engI.判分({1, 2})),
+        ("登记拒绝 list 被测对象", lambda: engI.登记被测对象(["s"])),
+        ("挂载拒绝 list 裁判身份", lambda: engI.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS", "rationale": "r"}, ["j"], "v1")),
+    ):
+        id_ok = False
+        try:
+            fn()
+        except ValueError:
+            id_ok = True
+        except TypeError:
+            id_ok = False  # 裸崩即未封堵
+        check(name + "（v0.3.7）", id_ok)
+    traced = [e for e in engI.ledger[n0:] if e["kind"] == "IDENTIFIER_REJECTED"]
+    check("畸形标识拒绝路径全部入链留痕（v0.3.7）",
+          len(traced) == 5 and all(e["payload"].get("channel") for e in traced))
+    check("畸形标识未污染内存态（v0.3.7）",
+          engI.questions == {} and engI.answers == {} and engI.results == {}
+          and engI.subject == "subj-id" and engI.semantic_judge is None)
+    check("畸形标识留痕后验链通过（v0.3.7）", engI.verify_ledger())
+    # 不可序列化题号不半提交：拒绝后题项不入册，重复出题不再二次崩
+    class _不可序列化:
+        def __hash__(self):
+            return 1
+    half_ok = False
+    try:
+        engI.出题(_不可序列化(), "题", {"type": "exact", "value": "a"})
+    except ValueError:
+        half_ok = engI.questions == {} and engI.verify_ledger()
+    except TypeError:
+        half_ok = False
+    check("不可序列化题号拒绝不半提交（v0.3.7）", half_ok)
+    # 建场口：非字符串裁判名称/版本拒绝建场
+    init_ok = False
+    try:
+        评测引擎(["judge"], "v1")
+    except ValueError:
+        init_ok = True
+    except TypeError:
+        init_ok = False
+    check("建场拒绝非字符串裁判名称（v0.3.7）", init_ok)
+    # 对照：字符串题号全流程不受影响
+    engI.出题("OK1", "1+1=?", {"type": "exact", "value": "2"})
+    engI.提交作答("OK1", "2")
+    check("字符串题号全流程不受影响（v0.3.7）",
+          engI.判分("OK1")["verdict"] == "PASS" and engI.verify_ledger())
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:

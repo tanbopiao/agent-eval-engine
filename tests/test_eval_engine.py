@@ -1043,3 +1043,68 @@ class 判分侧评分点契约兜旧版回归(unittest.TestCase):
         eng.提交作答("L3", "第四季度销售额为300万。")
         r = eng.判分("L3")
         self.assertEqual(r["verdict"], "FAIL")  # 默认违禁正则命中，如实 FAIL
+
+
+class 标识通道契约回归(unittest.TestCase):
+    """v0.3.7：题号/被测对象/裁判身份须为字符串——畸形标识响亮拒绝＋入链留痕，
+    不裸崩零留痕、不半提交。"""
+
+    def test_出题拒绝不可哈希题号(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题(["T1"], "题面", {"type": "exact", "value": "a"})
+        self.assertTrue(any(e["kind"] == "IDENTIFIER_REJECTED" for e in eng.ledger))
+        self.assertEqual(eng.questions, {})
+
+    def test_受答拒绝不可哈希题号(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        with self.assertRaises(ValueError):
+            eng.提交作答({"a": 1}, "答案")
+        self.assertTrue(any(e["kind"] == "IDENTIFIER_REJECTED" for e in eng.ledger))
+        self.assertEqual(eng.answers, {})
+
+    def test_判分拒绝不可哈希题号(self):
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "exact", "value": "a"})
+        eng.提交作答("Q1", "a")
+        with self.assertRaises(ValueError):
+            eng.判分({1, 2})
+        self.assertTrue(any(e["kind"] == "IDENTIFIER_REJECTED" for e in eng.ledger))
+        self.assertEqual(eng.results, {})
+
+    def test_不可序列化题号拒绝不半提交(self):
+        eng = _make_engine()
+        class 不可序列化:
+            def __hash__(self):
+                return 1
+        with self.assertRaises(ValueError):
+            eng.出题(不可序列化(), "题面", {"type": "exact", "value": "a"})
+        self.assertEqual(eng.questions, {})
+        self.assertTrue(eng.verify_ledger())
+
+    def test_登记拒绝非字符串被测对象(self):
+        eng = 评测引擎("judge-x", "v1")
+        with self.assertRaises(ValueError):
+            eng.登记被测对象(["subj"])
+        self.assertIsNone(eng.subject)
+        self.assertTrue(any(e["kind"] == "IDENTIFIER_REJECTED" for e in eng.ledger))
+
+    def test_挂载拒绝非字符串裁判身份(self):
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.挂载语义判分器(
+                lambda t, a, c: {"verdict": "PASS", "rationale": "r"}, ["j"], "v1")
+        self.assertIsNone(eng.semantic_judge)
+        self.assertTrue(any(e["kind"] == "IDENTIFIER_REJECTED" for e in eng.ledger))
+
+    def test_建场拒绝非字符串裁判名称(self):
+        with self.assertRaises(ValueError):
+            评测引擎(["judge"], "v1")
+
+    def test_字符串题号全流程不受影响(self):
+        eng = _make_engine()
+        eng.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+        eng.提交作答("Q1", "2")
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+        self.assertTrue(eng.verify_ledger())
