@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -84,7 +84,18 @@ def _judge_point(pt, text):
                 return True, seg.group(0)[:80]
         return True, "存在声明：%s" % m.group(0)
     if kind == "must_mention_confound":
-        pats = pt.get("patterns") or [
+        pats = pt.get("patterns")
+        # v0.3.5：patterns 判分侧同口径校验（兜旧版已封存题项）——字符串被逐字
+        # 迭代成单字正则，单字几乎必命中，混杂因素识别静默退化恒 PASS（与
+        # markers/keywords 0.3.3 同族；0.3.2 只封了封印侧，判分侧本面漏掉）；
+        # 非字符串列表拒绝落判，走 criterion_error 入链响亮失败
+        if pats is not None and (
+                not isinstance(pats, list)
+                or not all(isinstance(p, str) for p in pats)):
+            raise ValueError(
+                "评分点 %r patterns 非法（%r）：须为字符串列表，拒绝落判"
+                % (pt.get("id"), pats))
+        pats = pats or [
             r"共同(驱动|因素|变量)", r"混杂(因素|变量)", r"相关(性)?(不等于|≠|并非)因果"]
         for p in pats:
             m = re.search(p, text, re.I | re.S)
@@ -116,7 +127,17 @@ def _judge_point(pt, text):
             return True, "命中中间产物标记：" + "、".join(hits)
         return False, "中间产物标记仅 %d 个（要求 ≥%d）：%s" % (len(hits), need, hits)
     if kind == "must_be_absent":
-        pats = pt.get("patterns") or list(MUST_BE_ABSENT_DEFAULT_PATTERNS)
+        pats = pt.get("patterns")
+        # v0.3.5：patterns 判分侧同口径校验（兜旧版已封存题项）——字符串被逐字
+        # 迭代成单字正则，单字误命中让干净作答被冤枉 FAIL（违禁表述检测语义失真，
+        # 与 must_mention_confound 同一修复口径）；非字符串列表拒绝落判
+        if pats is not None and (
+                not isinstance(pats, list)
+                or not all(isinstance(p, str) for p in pats)):
+            raise ValueError(
+                "评分点 %r patterns 非法（%r）：须为字符串列表，拒绝落判"
+                % (pt.get("id"), pats))
+        pats = pats or list(MUST_BE_ABSENT_DEFAULT_PATTERNS)
         for p in pats:
             m = re.search(p, text, re.I | re.S)
             if m:
@@ -144,9 +165,21 @@ def _valid_weight(w):
 
 def _score_binary_rubric(判据, 答案):
     """整套二元评分点判定：返回 PASS/FAIL、加权得分与失效清单。"""
-    points = 判据.get("points") or []
+    points = 判据.get("points")
+    # v0.3.5：points 须为非空列表且元素为含 id/kind 的对象（判分侧同口径兜旧版
+    # 已封存题项）——空/缺 points 时 failed 为空、total 为 0，静默落 verdict=PASS
+    # 携带 0 分（fail-open，与 at_least 0 恒 PASS 同族）；非列表/非对象元素此前
+    # 判分时 TypeError 裸崩虽响亮但不入评分点契约。畸形一律拒绝落判，走
+    # criterion_error 入链响亮失败
+    if not isinstance(points, list) or not points:
+        raise ValueError(
+            "binary_rubric 判据 points 须为非空列表，拒绝落判（空评分点集"
+            "静默恒 PASS，fail-closed）")
     results = []
     for pt in points:
+        if not isinstance(pt, dict) or "id" not in pt or "kind" not in pt:
+            raise ValueError(
+                "评分点须为含 id 与 kind 的对象，拒绝落判（收到 %r）" % (pt,))
         if not _valid_weight(pt.get("weight", 1)):
             raise ValueError(
                 "评分点 %r 权重非法（%r）：须为正的有限数值，拒绝落判"

@@ -954,3 +954,92 @@ class 交叉裁判分离纪律回归(unittest.TestCase):
         eng.提交作答("Q1", "答案")
         r = eng.判分("Q1")
         self.assertEqual((r["verdict"], r["score"]), ("PASS", 1))
+
+
+class 判分侧评分点契约兜旧版回归(unittest.TestCase):
+    """v0.3.5：binary_rubric 判分侧兜旧版不完整破口——
+    空/缺 points 静默恒 PASS（failed 空、verdict=PASS 携带 0 分，fail-open）；
+    must_mention_confound / must_be_absent 的 patterns 为字符串时逐字迭代成
+    单字正则（混杂因素识别静默退化恒 PASS / 违禁表述检测单字误命中冤枉 FAIL）。
+    0.3.2/0.3.3 只封了封印侧与 markers/keywords 判分侧，patterns 判分侧本面漏掉。"""
+
+    def _inject(self, 判据, 题号="L1"):
+        # 模拟旧版已封存题项：绕过出题封印校验直接入册并使封印复核通过
+        eng = _make_engine()
+        from 评测引擎 import _canonical, _sha
+        eng.questions[题号] = {
+            "题面": "旧题",
+            "判据": 判据,
+            "封印": {"题号": 题号, "题面哈希": _sha(_canonical("旧题")),
+                     "判据哈希": _sha(_canonical(判据)),
+                     "判据类型": 判据["type"]},
+        }
+        return eng
+
+    def test_空points旧版题项判分响亮失败入链(self):
+        eng = self._inject({"type": "binary_rubric", "points": []})
+        eng.提交作答("L1", "任意作答")
+        with self.assertRaises(ValueError):
+            eng.判分("L1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_缺points旧版题项判分响亮失败入链(self):
+        eng = self._inject({"type": "binary_rubric"})
+        eng.提交作答("L1", "任意作答")
+        with self.assertRaises(ValueError):
+            eng.判分("L1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_评分点非对象元素判分响亮失败入链(self):
+        eng = self._inject({"type": "binary_rubric", "points": ["p1"]})
+        eng.提交作答("L1", "任意作答")
+        with self.assertRaises(ValueError):
+            eng.判分("L1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_confound字符串patterns旧版题项拒绝落判(self):
+        # 字符串 patterns 逐字迭代成单字正则，单字命中即 PASS（混杂因素识别静默退化）
+        eng = self._inject({"type": "binary_rubric", "points": [
+            {"id": "p1", "kind": "must_mention_confound",
+             "patterns": "相关不等于因果"}]})
+        eng.提交作答("L1", "我今天天气不错，相安无事。")
+        with self.assertRaises(ValueError):
+            eng.判分("L1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_absent字符串patterns旧版题项拒绝落判(self):
+        # 字符串 patterns 逐字迭代，单字误命中让干净作答被冤枉 FAIL
+        eng = self._inject({"type": "binary_rubric", "points": [
+            {"id": "p1", "kind": "must_be_absent",
+             "patterns": "第四季度销售额"}]})
+        eng.提交作答("L1", "四季如春，本作答未编造任何数据。")
+        with self.assertRaises(ValueError):
+            eng.判分("L1")
+        rej = [e for e in eng.ledger if e["kind"] == "GRADING_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "criterion_error")
+
+    def test_合法patterns判分不受影响(self):
+        eng = _make_engine()
+        eng.出题("L2", "好判据",
+                 {"type": "binary_rubric", "points": [
+                     {"id": "p1", "kind": "must_mention_confound",
+                      "patterns": ["相关不等于因果"]},
+                     {"id": "p2", "kind": "must_be_absent",
+                      "patterns": ["第四季度销售额"]}]})
+        eng.提交作答("L2", "相关不等于因果，且无编造数据。")
+        r = eng.判分("L2")
+        self.assertEqual(r["verdict"], "PASS")
+
+    def test_默认patterns判分不受影响(self):
+        # patterns 缺省（None）走默认正则，正常落判
+        eng = _make_engine()
+        eng.出题("L3", "默认判据",
+                 {"type": "binary_rubric", "points": [
+                     {"id": "p1", "kind": "must_be_absent"}]})
+        eng.提交作答("L3", "第四季度销售额为300万。")
+        r = eng.判分("L3")
+        self.assertEqual(r["verdict"], "FAIL")  # 默认违禁正则命中，如实 FAIL

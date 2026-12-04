@@ -34,3 +34,5 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 4. 新增行为先加回归用例再改实现（红→绿）。
 
 | 2026-12-04 | v0.3.4 numeric 判据有限性与容差契约＋分离纪律双向闭环破口：①numeric 判据封印只核「可转数字」不核有限性——float("nan")/1e999(inf) 通过封印入册，判分时 abs(n-nan)<=tol 恒 False，正确答案被静默判 FAIL 零留痕（与 0.3.1 NaN 权重同族：封印校验声称范围没补齐）；tolerance 此前完全未校验，负容差/NaN 容差同样恒 FAIL；②交叉裁判与被测对象同源仅判分运行时拦截且拒绝路径不入链（静默重抛，台账无痕迹），挂载先于登记时登记口不核与已挂载裁判同源；修复为封印侧 value 须有限、tolerance 须为非负有限数值拒绝入册，判分侧同口径拦截兜旧版已封存题项（criterion_error 入链），交叉裁判同源挂载即拒（cross_same_as_subject 入链）、登记口与已挂载裁判同源即拒（register_same_as_judge 入链）、分离违规拒绝路径一律 GRADING_REJECTED 入链留痕 | 80 例全绿（自测 68/68＋demo 端到端） |
+
+| 2026-12-04 | v0.3.5 binary_rubric 判分侧兜旧版不完整破口：①points 为空列表/缺失时判分静默恒 PASS——failed 为空、total 为 0，verdict=PASS 携带 0 分（fail-open，与 0.3.2 at_least 0 恒 PASS 同族）；②must_mention_confound / must_be_absent 的 patterns 为字符串时判分侧逐字迭代成单字正则——单字几乎必命中，混杂因素识别静默退化恒 PASS（fail-open）/ 违禁表述检测单字误命中冤枉 FAIL（0.3.2 只封了 patterns 封印侧，0.3.3 修 markers/keywords 判分侧时本面同族漏掉）；修复为判分侧 points 须为非空列表且元素为含 id/kind 的对象、patterns 须为字符串列表（缺省 None 走默认正则不受影响），畸形一律拒绝落判走 criterion_error 入链响亮失败，兜旧版已封存题项 | 87 例全绿（自测 68/68＋demo 端到端） |
