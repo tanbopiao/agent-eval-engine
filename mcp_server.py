@@ -16,7 +16,8 @@
     }
 
 工具一览（先 new_engine 建场，再按 登记被测 → 出题 → 作答 → 判分 → 报告 推进）：
-    new_engine       建场：登记判分模型身份（分离纪律：裁判必须显式在册）
+    new_engine       建场：登记判分模型身份（分离纪律：裁判必须显式在册）；
+                     在场重开显式回传 replaced＋旧场摘要并入链 FIELD_REPLACED（v0.3.9）
     register_subject 参赛登记：登记被测对象，未登记拒判
     seal_question    出题封印：题面/判据哈希入册，重复题号拒绝
     submit_answer    受控作答：答案哈希入账
@@ -58,10 +59,34 @@ def _dump(obj):
 
 @mcp.tool()
 def new_engine(judge_name: str, judge_version: str, judge_note: str = "") -> str:
-    """建场：创建评测引擎实例并登记判分模型身份（名称+版本必填，分离纪律硬约束）。"""
+    """建场：创建评测引擎实例并登记判分模型身份（名称+版本必填，分离纪律硬约束）。
+    已有在场评测时重开不是静默重置：回传显式携带 replaced 标记与旧场摘要
+    （报告根印/台账条数/进度），且新场台账首段入链 FIELD_REPLACED 留痕，
+    重置在新链自身可审计（v0.3.9 修重置型操作零回传）。"""
     global _engine
+    prev_summary = None
+    if _engine is not None:
+        # v0.3.9：重置型操作零回传——场内作答/落判/换名均拒静默覆盖，唯独整场
+        # 重开零提示：中途误调 new_engine 会把已封题与已交作答无声蒸发，调用方
+        # 无法分辨「正常首建」与「评测中途被重置」。重开时捕获旧场摘要，回传
+        # 显式提示，并在新场台账入链留痕（重置证据随新链存续）。
+        prev = _engine
+        prev_summary = {
+            "root_seal": prev.报告根印(),
+            "ledger_entries": len(prev.ledger),
+            "questions": len(prev.questions),
+            "answers": len(prev.answers),
+            "scored": len(prev.results),
+            "judge": prev.judge["name"] + "@" + prev.judge["version"],
+        }
     _engine = 评测引擎(judge_name, judge_version, judge_note)
-    return _dump({"ok": True, "judge": _engine.judge["name"] + "@" + _engine.judge["version"]})
+    if prev_summary is not None:
+        _engine._append("FIELD_REPLACED", {"previous": prev_summary})
+    out = {"ok": True, "judge": _engine.judge["name"] + "@" + _engine.judge["version"]}
+    if prev_summary is not None:
+        out["replaced"] = True
+        out["previous"] = prev_summary
+    return _dump(out)
 
 
 @mcp.tool()
