@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.9"
+__version__ = "0.4.0"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -721,6 +721,15 @@ class 评测引擎:
                     "交叉裁判（%s）与被测对象同源，双模校验失去独立性，拒绝挂载"
                     % cross_check["judge_id"]
                 )
+        # v0.4.0：挂载生效范围回传——无裁判时语义题判分以 PENDING_SEMANTIC 落判
+        #（挂起也是落判，防重判覆盖纪律对其生效），此后挂载裁判虽成功，存量挂起
+        # 题却被「已落判拒绝重判」永久锁死（重判须新开实例）。此前挂载回传与台账
+        # 对「N 题已死锁」零提示，操作者以为语义题从此可判——操作成功但生效范围
+        # 零回传（重置型操作零回传的镜像变体）。挂载即统计在场存量挂起题，回传
+        # 与入链携带 pending_locked（计数＋题号封顶），死锁范围操作面可见。
+        pending_locked = sorted(
+            题号 for 题号, r in self.results.items()
+            if r.get("verdict") == VERDICT_PENDING)
         self.semantic_judge = {
             "callable": judge_callable,
             "judge_id": judge_id,
@@ -730,7 +739,15 @@ class 评测引擎:
         self._append("SEMANTIC_JUDGE_MOUNTED", {
             "judge_id": judge_id, "version": judge_version,
             "cross_check": (cross_check or {}).get("judge_id"),
+            "pending_locked": len(pending_locked),
+            "pending_question_ids": pending_locked[:20],
         })
+        self.semantic_judge["pending_locked"] = len(pending_locked)
+        if pending_locked:
+            self.semantic_judge["pending_note"] = (
+                "在场 %d 题已按 PENDING_SEMANTIC 落判，本裁判无法对其重判"
+                "（已落判拒绝覆盖；复评须新开评测实例）：%s"
+                % (len(pending_locked), ", ".join(pending_locked[:20])))
         return self.semantic_judge
 
     def _run_semantic(self, 题号, 题面, 答案, 判据):
@@ -1758,6 +1775,37 @@ def selftest():
     cap_stat = engC.台账事件统计()
     check("拒绝明细出口封顶（v0.3.8）",
           cap_stat["拒绝事件数"] == 60 and len(cap_stat["拒绝事件"]) == REJECTION_DETAIL_CAP)
+
+    # （v0.4.0）挂载生效范围回传：存量挂起题死锁不再静默
+    engL = 评测引擎("裁判L", "1.0")
+    engL.登记被测对象("subj-L")
+    engL.出题("LQ1", "语义题面一", {"type": "semantic"})
+    engL.出题("LQ2", "语义题面二", {"type": "semantic"})
+    engL.提交作答("LQ1", "作答一")
+    engL.提交作答("LQ2", "作答二")
+    r_pending = engL.判分("LQ1")
+    check("无裁判语义题按挂起落判（v0.4.0 前置态）",
+          r_pending["verdict"] == VERDICT_PENDING)
+    mountedL = engL.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "ok"},
+                                  "judge-l", "2.0")
+    check("挂载回传携带存量挂起死锁计数（v0.4.0）",
+          mountedL.get("pending_locked") == 1 and "LQ1" in mountedL.get("pending_note", ""))
+    mount_entry = [e for e in engL.ledger if e["kind"] == "SEMANTIC_JUDGE_MOUNTED"][-1]
+    check("挂载入链携带死锁计数与题号封顶（v0.4.0）",
+          mount_entry["payload"]["pending_locked"] == 1
+          and mount_entry["payload"]["pending_question_ids"] == ["LQ1"])
+    refusedL = False
+    try:
+        engL.判分("LQ1")
+    except ValueError:
+        refusedL = True
+    check("挂载后存量挂起题仍拒重判（防覆盖纪律不变，v0.4.0）", refusedL)
+    engM = 评测引擎("裁判M", "1.0")
+    engM.登记被测对象("subj-M")
+    mountedM = engM.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "ok"},
+                                  "judge-m", "2.0")
+    check("无存量挂起时挂载零噪音（v0.4.0）",
+          mountedM.get("pending_locked") == 0 and "pending_note" not in mountedM)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
