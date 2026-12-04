@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -331,12 +331,41 @@ class 评测引擎:
                 "已知类型：%s）" % (判据["type"], ", ".join(KNOWN_CRITERION_TYPES))
             )
         if 判据["type"] == "regex":
+            # v0.3.6：判别值 pattern 本身无契约——空 pattern 可编译但 re.search
+            # 恒命中（任意作答恒 PASS，fail-open）；非字符串 str() 强转后可编译
+            # 即收、判分却用原值 TypeError 裸崩（封印声称拒畸形却放行到判分，
+            # 契约错位，与 0.3.2 at_least 同族）。对齐同仓 rubric must_regex 契约
+            # （0.3.2 已拒空/非字符串 pattern，顶层判据同面漏掉）。
+            if not isinstance(判据.get("pattern"), str) or not 判据["pattern"]:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_regex_pattern",
+                    "detail": "pattern=%r 须为非空字符串" % 判据.get("pattern")})
+                raise ValueError("regex 判据的 pattern 须为非空字符串，拒绝封印")
             try:
-                re.compile(str(判据.get("pattern", "")))
+                re.compile(判据["pattern"])
             except re.error as e:
                 self._append("SEAL_REJECTED", {
                     "题号": 题号, "reason": "invalid_regex", "detail": str(e)})
                 raise ValueError("regex 判据的 pattern 无法编译（%s），拒绝封印" % e)
+        if 判据["type"] in ("exact", "contains", "not_contains"):
+            # v0.3.6：判别值 value 本身无契约——缺 value 封印放行、判分才 KeyError
+            # 走 criterion_error（契约错位）；contains 空 value `"" in 答案` 恒 PASS、
+            # not_contains 空 value 恒 FAIL（冤枉干净作答），判别值退化判分无意义，
+            # 封印即拒。exact 空 value 语义有效（作答须为空）放行。
+            if "value" not in 判据:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_criterion_value",
+                    "detail": "type=%s 缺 value 键" % 判据["type"]})
+                raise ValueError("%s 判据缺 value，拒绝封印" % 判据["type"])
+            if 判据["type"] in ("contains", "not_contains") \
+                    and str(判据["value"]) == "":
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "invalid_criterion_value",
+                    "detail": "type=%s value=%r 为空判别值"
+                              % (判据["type"], 判据["value"])})
+                raise ValueError(
+                    "%s 判据的 value 不得为空（空判别值判分恒 PASS/恒 FAIL），拒绝封印"
+                    % 判据["type"])
         if 判据["type"] == "numeric":
             # v0.3.4：有限性与容差契约同口径校验——float("nan")/1e999(inf) 可转数字
             # 但判分时 abs(n-nan)<=tol 恒 False、负容差同理恒 False，正确答案被静默
@@ -535,6 +564,23 @@ class 评测引擎:
             raise TypeError(
                 "确定性判分要求字符串作答，收到 %s" % type(答案).__name__)
         t = 判据["type"]
+        if t in ("exact", "contains", "not_contains", "regex"):
+            # v0.3.6：判别值判分侧同口径契约（兜旧版已封存题项）——空 pattern
+            # 恒命中、空 value 恒 PASS/恒 FAIL、缺 value/非字符串 pattern 判分
+            # 才炸（契约错位），一律拒绝落判走 criterion_error 入链响亮失败，
+            # 不静默落判（与 0.3.4 numeric 判分侧同口径）
+            if t == "regex":
+                pat = 判据.get("pattern")
+                if not isinstance(pat, str) or not pat:
+                    raise ValueError(
+                        "regex 判据畸形（pattern=%r）：须为非空字符串，拒绝落判" % pat)
+            else:
+                if "value" not in 判据:
+                    raise ValueError("%s 判据畸形：缺 value 键，拒绝落判" % t)
+                if t in ("contains", "not_contains") and str(判据["value"]) == "":
+                    raise ValueError(
+                        "%s 判据畸形（value=%r）：空判别值判分恒 %s，拒绝落判"
+                        % (t, 判据["value"], "PASS" if t == "contains" else "FAIL"))
         if t == "exact":
             return 答案.strip() == str(判据["value"]).strip()
         if t == "contains":
@@ -1431,6 +1477,49 @@ def selftest():
     except ValueError:
         oor = True
     check("分数越界响亮失败", oor)
+
+    # 18 v0.3.6：判别值契约——空 pattern/空 value/缺 value/非字符串 pattern 封印即拒，
+    # 判分侧同口径兜旧版响亮失败
+    engV = 评测引擎("judge-placeholder", "v0", "判别值契约")
+    engV.登记被测对象("v-agent")
+    v_bad = [
+        ("regex 空 pattern 拒封印", {"type": "regex", "pattern": ""}),
+        ("regex 非字符串 pattern 拒封印", {"type": "regex", "pattern": 42}),
+        ("contains 空 value 拒封印", {"type": "contains", "value": ""}),
+        ("not_contains 空 value 拒封印", {"type": "not_contains", "value": ""}),
+        ("exact 缺 value 拒封印", {"type": "exact"}),
+    ]
+    for i, (name, crit) in enumerate(v_bad):
+        ok = False
+        try:
+            engV.出题("V%d" % i, "判别值契约题", crit)
+        except ValueError:
+            ok = True
+        check(name, ok)
+    check("判别值拒绝路径验链通过", engV.verify_ledger())
+    # exact 空 value 语义有效（作答须为空）放行且判分语义正确
+    engV.出题("VOK", "空作答题", {"type": "exact", "value": ""})
+    engV.提交作答("VOK", "")
+    check("exact 空 value 放行且空作答命中", engV.判分("VOK")["verdict"] == "PASS")
+    # 判分侧兜旧版：已封存畸形判据拒绝落判（criterion_error 响亮失败）
+    legacy_ok = False
+    try:
+        engV._score_deterministic({"type": "regex", "pattern": ""}, "任意作答")
+    except ValueError:
+        legacy_ok = True
+    check("判分侧兜旧版空 pattern 拒绝落判", legacy_ok)
+    legacy_ok = False
+    try:
+        engV._score_deterministic({"type": "contains", "value": ""}, "任意作答")
+    except ValueError:
+        legacy_ok = True
+    check("判分侧兜旧版空 value 拒绝落判", legacy_ok)
+    legacy_ok = False
+    try:
+        engV._score_deterministic({"type": "exact"}, "任意作答")
+    except ValueError:
+        legacy_ok = True
+    check("判分侧兜旧版缺 value 拒绝落判", legacy_ok)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
