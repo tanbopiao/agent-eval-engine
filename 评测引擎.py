@@ -30,7 +30,7 @@ import re
 import sys
 from datetime import datetime
 
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -163,9 +163,11 @@ def _valid_weight(w):
         and math.isfinite(w) and w > 0
 
 
+REJECTION_DETAIL_CAP = 50   # v0.3.8：拒绝事件详情出口封顶（全量在 ledger 可验链追溯）
+
+
 def _valid_identifier(value):
     """v0.3.7：标识通道契约——题号/被测对象标识/裁判身份须为字符串。
-
     破口机理（标识字段无任何契约）：不可哈希题号（list/dict/set）让出题/受答/
     判分入口的成员测试裸崩 TypeError 零留痕；可哈希但不可序列化的题号（自定义
     对象）让出题半提交——题项已入册而 QUESTION_SEALED 未入链，且后续所有携带
@@ -822,7 +824,8 @@ class 评测引擎:
             # 反复重判可重试直到 PASS，先前落判被静默覆盖（与作答不可覆盖同一纪律）；
             # 判分执行失败未落判的题项仍可修复后重判（见 0.2.4 语义裁判错误路径）
             self._append("SCORE_OVERWRITE_REJECTED", {
-                "题号": 题号, "existing_verdict": self.results[题号]["verdict"]})
+                "题号": 题号, "reason": "overwrite_attempt",
+                "existing_verdict": self.results[题号]["verdict"]})
             raise ValueError(
                 "题号 %s 已落判（%s），拒绝重判覆盖（判分与作答同一不可变纪律；"
                 "对结果有异议须新开评测实例复评）"
@@ -922,11 +925,48 @@ class 评测引擎:
         return result
 
     # ---------- 报告 ----------
+    def 台账事件统计(self):
+        """v0.3.8：台账事件统一出口——「留痕有写无读」同族修复（sop-retrieval-mcp
+        0.1.16 先例：留痕健在但没有通往操作面的读路径等于没留痕）。
+
+        破口机理：哈希链写入八类拒绝/留痕事件（SEAL_REJECTED / ANSWER_REJECTED /
+        GRADING_REJECTED / IDENTIFIER_REJECTED / SUBJECT_SWAP_REJECTED /
+        SEMANTIC_JUDGE_REJECTED / SCORE_OVERWRITE_REJECTED 及 criterion_error），
+        但操作面两个读出口（报告摘要/验链）零携带——MCP 操作者事后看到的只有
+        verified 布尔与条数，无法分辨干净运行与满是拒绝的运行，无法回答「发生过
+        什么拒绝、影响哪些题」。本方法把事件统计与拒绝明细统一读出，供全部操作面
+        出口接入。拒绝事件详情封顶最近 50 条（REJECTION_DETAIL_CAP），防长评测
+        报告膨胀；全量明细仍在 ledger 内可验链追溯。
+        """
+        counts = {}
+        rejections = []
+        for entry in self.ledger:
+            kind = entry["kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+            payload = entry["payload"]
+            is_rejection = kind.endswith("_REJECTED") or (
+                isinstance(payload, dict) and payload.get("reason") == "criterion_error")
+            if is_rejection:
+                rejections.append({
+                    "seq": entry["seq"], "kind": kind,
+                    "题号": payload.get("题号") if isinstance(payload, dict) else None,
+                    "reason": payload.get("reason") if isinstance(payload, dict) else None,
+                })
+        return {
+            "事件统计": dict(sorted(counts.items())),
+            "拒绝事件数": len(rejections),
+            "拒绝事件": rejections[-REJECTION_DETAIL_CAP:],
+        }
+
     def 报告摘要(self):
         rows = []
         for 题号 in sorted(self.questions):
             r = self.results.get(题号, {"verdict": "UNSCORED", "level": "-"})
-            rows.append({"题号": 题号, "verdict": r["verdict"], "level": r.get("level", "-")})
+            # v0.3.8：rows 增加作答状态——「已作答未判分」与「从未作答」此前同为
+            # UNSCORED，操作面不可分辨（同一「操作面看不见状态」族）；补「已作答」
+            # 字段后评测完成度一目了然。
+            rows.append({"题号": 题号, "verdict": r["verdict"], "level": r.get("level", "-"),
+                         "已作答": 题号 in self.answers})
         return {
             "engine_version": __version__,
             "judge": dict(self.judge),
@@ -934,6 +974,9 @@ class 评测引擎:
             "rows": rows,
             "ledger_verified": self.verify_ledger(),
             "报告根印": self.报告根印(),
+            # v0.3.8：事件统一出口接入报告——拒绝历史随报告可审计，报告根印
+            # 同时锚定这些事件，对印复算口径不变。
+            **self.台账事件统计(),
         }
 
 
@@ -1648,6 +1691,73 @@ def selftest():
     engI.提交作答("OK1", "2")
     check("字符串题号全流程不受影响（v0.3.7）",
           engI.判分("OK1")["verdict"] == "PASS" and engI.verify_ledger())
+
+    # 20 v0.3.8：台账事件统一出口——拒绝/留痕事件须有通往操作面的读路径
+    #（「留痕有写无读」同族，sop-retrieval-mcp 0.1.16 先例）
+    engE = 评测引擎("judge-ev", "v1")
+    engE.登记被测对象("subj-ev")
+    engE.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+    engE.出题("Q2", "2+2=?", {"type": "exact", "value": "4"})
+    rej_ok = False
+    try:
+        engE.出题("Q1", "x", {"type": "exact", "value": "2"})
+    except ValueError:
+        rej_ok = True
+    check("事件出口前置：重复出题拒绝", rej_ok)
+    engE.提交作答("Q1", "2")
+    dup_ans_ok = False
+    try:
+        engE.提交作答("Q1", "3")
+    except ValueError:
+        dup_ans_ok = True
+    engE.判分("Q1")
+    rejudge_ok = False
+    try:
+        engE.判分("Q1")
+    except ValueError:
+        rejudge_ok = True
+    stat = engE.台账事件统计()
+    check("事件统计含拒绝种类与次数（v0.3.8）",
+          stat["拒绝事件数"] == 3
+          and stat["事件统计"].get("SEAL_REJECTED") == 1
+          and stat["事件统计"].get("ANSWER_REJECTED") == 1
+          and stat["事件统计"].get("SCORE_OVERWRITE_REJECTED") == 1)
+    check("拒绝明细携带题号与原因（v0.3.8）",
+          all(r.get("题号") and r.get("reason") for r in stat["拒绝事件"])
+          and {r["kind"] for r in stat["拒绝事件"]} == {
+              "SEAL_REJECTED", "ANSWER_REJECTED", "SCORE_OVERWRITE_REJECTED"})
+    rep = engE.报告摘要()
+    check("报告摘要携带事件统计（v0.3.8）",
+          rep["拒绝事件数"] == 3 and rep["事件统计"].get("SEAL_REJECTED") == 1)
+    check("报告根印锚定拒绝事件（v0.3.8）",
+          isinstance(rep["报告根印"], str) and len(rep["报告根印"]) == 16
+          and rep["ledger_verified"])
+    # 干净实例：拒绝数为 0，操作面可分辨干净运行
+    clean = 评测引擎("judge-clean", "v1")
+    check("干净实例拒绝数为零（v0.3.8）", clean.台账事件统计()["拒绝事件数"] == 0)
+    # rows 作答状态：已作答未判分与从未作答可分辨
+    engE.提交作答("Q2", "4")
+    rows = {r["题号"]: r for r in engE.报告摘要()["rows"]}
+    check("rows 作答状态可分辨（v0.3.8）",
+          rows["Q1"]["已作答"] is True and rows["Q2"]["已作答"] is True
+          and rows["Q2"]["verdict"] == "UNSCORED")
+    engE.出题("Q3", "3+3=?", {"type": "exact", "value": "6"})
+    rows = {r["题号"]: r for r in engE.报告摘要()["rows"]}
+    check("未作答题项状态为假（v0.3.8）",
+          rows["Q3"]["已作答"] is False and rows["Q3"]["verdict"] == "UNSCORED")
+    # 拒绝明细封顶：出口不随长评测膨胀
+    engC = 评测引擎("judge-cap", "v1")
+    engC.登记被测对象("subj-cap")
+    engC.出题("C1", "题", {"type": "exact", "value": "a"})
+    engC.提交作答("C1", "ok")   # 首次成功入账，其后 60 次全部拒绝
+    for _ in range(60):
+        try:
+            engC.提交作答("C1", "x")
+        except ValueError:
+            pass
+    cap_stat = engC.台账事件统计()
+    check("拒绝明细出口封顶（v0.3.8）",
+          cap_stat["拒绝事件数"] == 60 and len(cap_stat["拒绝事件"]) == REJECTION_DETAIL_CAP)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
