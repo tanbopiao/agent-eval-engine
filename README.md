@@ -1,13 +1,15 @@
 <!-- mcp-name: io.github.tanbopiao/agent-eval-engine -->
 
-# 评测引擎 · Verifiable Eval Engine（骨架版）
+# 评测引擎 · Verifiable Eval Engine
+
+> **Verifiable Eval Engine** — a single-file evaluation engine for AI agents: deterministic-first grading, hash-chained ledgers, and judge/subject separation. Pure Python stdlib, zero dependencies.
 
 [![MCP server](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine)
 
 > 给智能体评测装上「可验证」底座的单文件引擎：**确定性判分优先、哈希链台账、判分与被测分离**。
 > 纯 Python 标准库，零第三方依赖，单文件即用。
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.7%2B-blue.svg)](https://www.python.org/)
 [![Agent Eval Engine MCP server](https://mcprush.com/badge/agent-eval-engine-mcp/card.svg)](https://mcprush.com/to/agent-eval-engine-mcp?ref=badge)
 
@@ -114,7 +116,7 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 
 ## License
 
-Dual-licensed: AGPL-3.0 (default) or a commercial license for closed-source use — see [DUAL-LICENSE.md](DUAL-LICENSE.md).
+Licensed under [Apache-2.0](LICENSE) — free for commercial and closed-source use with attribution.
 
 ## 🌐 智能体生态社区
 
