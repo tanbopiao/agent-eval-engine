@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 许可证由 AGPL-3.0 调整为 Apache-2.0（版权持有人唯一，重许可合规）。
 - 标题移除「骨架版」字样。
 
+## [0.4.5] - 2026-12-06
+
+### Fixed
+- 灾难性回溯正则挂死族收口（ReDoS）：封印侧此前对判据正则只验 `re.compile` 可编译性，`(a+)+$` 类可编译回溯正则照常入册；判分侧 `re.search` 无超时，遇非匹配尾部指数回溯，判分永不返回——零留痕（criterion_error 都走不到）、零恢复，整个评测场不可用。修法为纯静态危险形态检查：嵌套量词（量词化组内再含量词且组外为无界量词）是灾难性回溯必要结构，平衡括号扫描命中即拒，宁拒勿挂（误拒可改写为有界形式绕开）。封印侧 SEAL_REJECTED（reason=regex_backtracking_risk）拒绝入册，覆盖顶层 regex 判据与 binary_rubric 的 must_regex/must_mention_confound/must_be_absent 全部入口；判分侧（兜旧版路径）危险 pattern 抛 ValueError 走既有 criterion_error 响亮失败入链。另设 pattern 长度上限 1000、列表数量上限 32。反教训留痕：线程超时方案对 CPython re 无效（回溯在 C 层执行不释放 GIL，worker 挂死后 join 超时同样永不返回），故换轨静态检查。
+- 新增回归 4 例；复现脚本 2/2→0/2（封印侧快速拒绝，exit=1 而非挂死），selftest 115/115 全绿。
+
 ## [0.4.4] - 2026-12-05
 
 ### Fixed

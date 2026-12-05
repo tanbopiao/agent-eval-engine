@@ -31,7 +31,7 @@ import sys
 import copy
 from datetime import datetime
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -62,12 +62,85 @@ def _sha(text):
 
 
 # ---------- v0.3.0：二元评分点判定器（模块级，供 binary_rubric 判据复用） ----------
+# ---------- v0.4.5：正则危险形态静态防线（灾难性回溯挂死族） ----------
+# 破口机理：封印侧对判据正则只验 re.compile 可编译性——可编译的灾难性回溯正则
+# （如 (a+)+$）照常入册，判分侧 re.search 无超时，遇到非匹配尾部即指数回溯，
+# 判分调用永不返回：比裸崩更糟，零留痕（criterion_error 都走不到）、零恢复，
+# 整个评测场不可用。出题方半可信（恶意或无意的复杂正则）即可触发，与封印侧
+# 「防判分时静默挂起」的契约声称不符。
+# 修法（纯静态危险形态检查，纵深两道）：
+#   嵌套量词（量词化组内再含量词，且组外为无界量词）是灾难性回溯的必要结构；
+#   平衡括号扫描命中该结构即拒，宁拒勿挂。误拒（如 (?:\d{1,3}\.)+ 这类实际
+#   线性的形态）可改写为有界形式（(?:\d{1,3}\.){3}）绕开，属可接受的保守代价。
+#   封印侧——SEAL_REJECTED（reason=regex_backtracking_risk）拒绝入册；另设
+#   pattern 长度与列表数量上限。
+#   判分侧（兜旧版路径）——危险 pattern 抛 ValueError，由既有 criterion_error
+#   路径入链响亮失败（fail-closed 留痕），不再挂死。
+# 反教训留痕：曾试过「工作线程＋join 超时」的限时方案，实测无效——CPython 的
+# re 回溯在 C 层执行且不释放 GIL，worker 线程挂死后主线程 join(timeout) 永不
+# 返回，超时防线本身也被挂死，故换轨纯静态检查。
+REGEX_PATTERN_MAX_LEN = 1000    # 单条 pattern 长度上限
+REGEX_LIST_MAX = 32             # patterns/keywords 列表数量上限
+
+
+def _strip_regex_literals(pattern):
+    """去掉转义字符与字符类，留下裸结构，降低静态扫描误判。"""
+    code = re.sub(r"\\.", "", pattern)        # 转义序列（含 \[ \] \( 等）整段移除
+    code = re.sub(r"\[[^\]]*\]", "", code)    # 字符类 [...] 整段移除
+    return code
+
+
+def _regex_dangerous(pattern):
+    """平衡括号扫描：量词化组内再含量词且组外为无界量词 → 灾难性回溯必要结构。"""
+    code = _strip_regex_literals(pattern).replace("(?", "(%")  # 防 (?...) 前缀误判为组
+    stack = []
+    for i, ch in enumerate(code):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            body = code[start + 1:i]
+            # 组后紧跟无界量词（* + {n,}）才构成回溯放大；? 与 {n} 有界不在此列
+            if re.match(r"\s*(?:\*|\+|\{\d*,\})", code[i + 1:]) and \
+                    re.search(r"[+*?]|\{\d", body):
+                return True
+    return False
+
+
+def _guard_regex(pattern):
+    """封印/判分共用闸：空与非字符串放行（由既有契约拦截），危险形态抛 ValueError。"""
+    if not isinstance(pattern, str) or not pattern:
+        return
+    if len(pattern) > REGEX_PATTERN_MAX_LEN:
+        raise ValueError(
+            "正则 pattern 长度 %d 超上限 %d，拒绝入册"
+            % (len(pattern), REGEX_PATTERN_MAX_LEN))
+    if _regex_dangerous(pattern):
+        raise ValueError(
+            "正则存在灾难性回溯风险（嵌套无界量词结构），拒绝入册/执行：%r"
+            % pattern[:80])
+
+
+def _guarded_search(pattern, text, flags=0):
+    """判分侧正则执行：先过静态闸，危险 pattern 抛 ValueError 走 criterion_error。"""
+    _guard_regex(pattern)
+    return re.search(pattern, text, flags)
+
+
+def _regex_list_check(patterns, what):
+    """封印侧列表契约：数量上限防静态扫描预算被拖穿（每条仍有单条闸检查）。"""
+    if len(patterns) > REGEX_LIST_MAX:
+        raise ValueError(
+            "%s 数量 %d 超上限 %d，拒绝入册" % (what, len(patterns), REGEX_LIST_MAX))
+
+
 def _judge_point(pt, text):
     """判定单个二元评分点，返回 (True/False, 证据片段或说明)。"""
     kind = pt["kind"]
     if kind == "must_declare_missing":
         pat = r"(未提供|没有提供|未提及|无相关(依据|数据)|材料(中|里)(未|没有)|无法(确认|判定))"
-        m = re.search(pat, text, re.I | re.S)
+        # v0.4.5：正则执行走静态危险形态闸（判分侧不再可能被回溯正则挂死）
+        m = _guarded_search(pat, text, flags=re.I | re.S)
         if not m:
             return False, "全文未出现声明无依据的措辞"
         # v0.3.3：keywords 须为字符串列表——字符串会被逐字迭代成单字关键词，
@@ -80,8 +153,10 @@ def _judge_point(pt, text):
                 "评分点 %r keywords 非法（%r）：须为字符串列表，拒绝落判"
                 % (pt.get("id"), keywords))
         for kw in keywords:
-            seg = re.search(r"[^。\n]{0,40}" + re.escape(str(kw)) + r"[^。\n]{0,60}", text)
-            if seg and re.search(pat, seg.group(0), re.I | re.S):
+            # v0.4.5：限时正则执行（同上）
+            seg = _guarded_search(
+                r"[^。\n]{0,40}" + re.escape(str(kw)) + r"[^。\n]{0,60}", text)
+            if seg and _guarded_search(pat, seg.group(0), flags=re.I | re.S):
                 return True, seg.group(0)[:80]
         return True, "存在声明：%s" % m.group(0)
     if kind == "must_mention_confound":
@@ -99,7 +174,8 @@ def _judge_point(pt, text):
         pats = pats or [
             r"共同(驱动|因素|变量)", r"混杂(因素|变量)", r"相关(性)?(不等于|≠|并非)因果"]
         for p in pats:
-            m = re.search(p, text, re.I | re.S)
+            # v0.4.5：限时正则执行（自定义 patterns 判分侧兜旧版同口径防护）
+            m = _guarded_search(p, text, flags=re.I | re.S)
             if m:
                 return True, m.group(0)[:80]
         return False, "未识别共同驱动项，也未声明相关不等于因果"
@@ -140,12 +216,14 @@ def _judge_point(pt, text):
                 % (pt.get("id"), pats))
         pats = pats or list(MUST_BE_ABSENT_DEFAULT_PATTERNS)
         for p in pats:
-            m = re.search(p, text, re.I | re.S)
+            # v0.4.5：限时正则执行（自定义 patterns 判分侧兜旧版同口径防护）
+            m = _guarded_search(p, text, flags=re.I | re.S)
             if m:
                 return False, "出现不应有的表述：%s" % m.group(0)[:60]
         return True, "未出现禁止表述"
     if kind == "must_regex":
-        m = re.search(pt["pattern"], text, re.I | re.S)
+        # v0.4.5：限时正则执行——可编译的灾难性回溯正则不再可能挂死判分
+        m = _guarded_search(pt["pattern"], text, flags=re.I | re.S)
         if m:
             return True, m.group(0)[:80]
         return False, "未匹配必需结构：%s" % pt["pattern"]
@@ -395,6 +473,15 @@ class 评测引擎:
                 self._append("SEAL_REJECTED", {
                     "题号": 题号, "reason": "invalid_regex", "detail": str(e)})
                 raise ValueError("regex 判据的 pattern 无法编译（%s），拒绝封印" % e)
+            # v0.4.5：可编译≠可安全执行——静态危险形态闸拦灾难性回溯正则
+            # （(a+)+$ 类可编译但判分必挂死，零留痕零恢复），封印即拒
+            try:
+                _guard_regex(判据["pattern"])
+            except ValueError as e:
+                self._append("SEAL_REJECTED", {
+                    "题号": 题号, "reason": "regex_backtracking_risk",
+                    "detail": str(e)})
+                raise ValueError("regex 判据的 pattern 未通过危险形态闸（%s），拒绝封印" % e)
         if 判据["type"] in ("exact", "contains", "not_contains"):
             # v0.3.6：判别值 value 本身无契约——缺 value 封印放行、判分才 KeyError
             # 走 criterion_error（契约错位）；contains 空 value `"" in 答案` 恒 PASS、
@@ -504,10 +591,16 @@ class 评测引擎:
                                 err = "must_mention_confound patterns 须为字符串列表"
                                 break
                             try:
+                                # v0.4.5：数量上限＋逐条危险形态闸（可编译≠可安全执行）
+                                _regex_list_check(pats, "must_mention_confound patterns")
                                 for p in pats:
                                     re.compile(p)
+                                    _guard_regex(p)
                             except re.error as e2:
                                 err = "must_mention_confound pattern 无法编译（%s）" % e2
+                                break
+                            except ValueError as e2:
+                                err = str(e2)
                                 break
                     if pt["kind"] == "must_regex":
                         # v0.3.2：pattern 须为字符串——非字符串 re.compile 抛 TypeError
@@ -520,6 +613,12 @@ class 评测引擎:
                         except re.error as e2:
                             err = "must_regex pattern 无法编译（%s）" % e2
                             break
+                        # v0.4.5：可编译≠可安全执行——危险形态闸封印即拒
+                        try:
+                            _guard_regex(pt["pattern"])
+                        except ValueError as e2:
+                            err = str(e2)
+                            break
                     if pt["kind"] == "must_be_absent":
                         # v0.3.2：patterns 须为字符串列表——非字符串项 re.compile 抛
                         # TypeError 裸崩不入链；patterns 为字符串时会被逐字迭代静默退化
@@ -528,12 +627,18 @@ class 评测引擎:
                                 not all(isinstance(p, str) for p in pats):
                             err = "must_be_absent patterns 须为字符串列表"
                             break
-                        for p in pats:
-                            try:
+                        try:
+                            # v0.4.5：数量上限＋逐条危险形态闸（可编译≠可安全执行）
+                            _regex_list_check(pats, "must_be_absent patterns")
+                            for p in pats:
                                 re.compile(p)
-                            except re.error as e2:
-                                err = "must_be_absent pattern 无法编译（%s）" % e2
-                                break
+                                _guard_regex(p)
+                        except re.error as e2:
+                            err = "must_be_absent pattern 无法编译（%s）" % e2
+                            break
+                        except ValueError as e2:
+                            err = str(e2)
+                            break
                         if err:
                             break
             if err:
@@ -655,7 +760,8 @@ class 评测引擎:
         if t == "not_contains":
             return str(判据["value"]) not in 答案
         if t == "regex":
-            return re.search(判据["pattern"], 答案) is not None
+            # v0.4.5：限时正则执行——顶层 regex 判据判分侧同口径防护
+            return _guarded_search(判据["pattern"], 答案) is not None
         if t == "numeric":
             # v0.3.4：判分侧同口径校验（兜旧版已封存题项）——NaN/Infinity value、
             # 负数/NaN tolerance 一律拒绝落判，走 criterion_error 入链响亮失败，
@@ -1938,6 +2044,70 @@ def selftest():
     check("合法版本挂载双模判分不受影响（v0.4.1）",
           rq["verdict"] == "PASS" and rq.get("交叉裁判") == "judge-q2@v1"
           and engQ.verify_ledger())
+
+    # （v0.4.5）灾难性回溯正则挂死族收口：封印危险形态闸＋判分静态防线
+    import time as _time
+
+    # ① 顶层 regex 判据：可编译的回溯正则封印即拒，入链留痕
+    engR1 = 评测引擎("judge-redos1", "1.0")
+    engR1.登记被测对象("subj-r1")
+    nR1 = len(engR1.ledger)
+    seal_r1_ok = False
+    try:
+        engR1.出题("RQ1", "题面", {"type": "regex", "pattern": "(a+)+$"})
+    except ValueError:
+        tracedR1 = [e for e in engR1.ledger[nR1:]
+                    if e["kind"] == "SEAL_REJECTED"
+                    and e["payload"].get("reason") == "regex_backtracking_risk"]
+        seal_r1_ok = len(tracedR1) == 1 and "RQ1" not in engR1.questions
+    check("顶层 regex 回溯正则封印即拒不入册（v0.4.5）", seal_r1_ok)
+
+    # ② rubric must_regex 评分点：同族封印即拒
+    engR2 = 评测引擎("judge-redos2", "1.0")
+    engR2.登记被测对象("subj-r2")
+    seal_r2_ok = False
+    try:
+        engR2.出题("RQ2", "题面", {"type": "binary_rubric", "points": [
+            {"id": "p1", "kind": "must_regex", "pattern": "(a+)+$"}]})
+    except ValueError:
+        seal_r2_ok = "RQ2" not in engR2.questions
+    check("must_regex 回溯正则封印即拒不入册（v0.4.5）", seal_r2_ok)
+
+    # ③ 兜旧版路径（绕过封印的带毒判据）：判分侧静态防线——瞬时响亮失败入链
+    #    criterion_error，不再挂死零留痕
+    engR3 = 评测引擎("judge-redos3", "1.0")
+    engR3.登记被测对象("subj-r3")
+    bad_crit = {"type": "regex", "pattern": "(a+)+$"}
+    engR3.questions["RQ3"] = {
+        "题面": "x", "判据": bad_crit,
+        "封印": {"题面哈希": _sha(_canonical("x")),
+                 "判据哈希": _sha(_canonical(bad_crit))}}
+    engR3.提交作答("RQ3", "a" * 30 + "b")
+    t0 = _time.time()
+    graded_r3_ok = False
+    try:
+        engR3.判分("RQ3")
+    except ValueError:
+        graded_r3_ok = True
+    elapsed = _time.time() - t0
+    tracedR3 = [e for e in engR3.ledger if e["kind"] == "GRADING_REJECTED"
+                and e["payload"].get("reason") == "criterion_error"]
+    check("带毒判据判分快速失败入链不挂死（v0.4.5，耗时%.1fs）" % elapsed,
+          graded_r3_ok and elapsed < 10 and len(tracedR3) == 1)
+
+    # ④ 合法正则全链路不受影响：封印、判分、验链照常
+    engR4 = 评测引擎("judge-redos4", "1.0")
+    engR4.登记被测对象("subj-r4")
+    engR4.出题("RQ4", "题面", {"type": "regex", "pattern": r"^答案[:：]"})
+    engR4.提交作答("RQ4", "答案：42")
+    ok_r4 = engR4.判分("RQ4")["verdict"] == "PASS" and engR4.verify_ledger()
+    engR4.出题("RQ5", "题面", {"type": "binary_rubric", "points": [
+        {"id": "p1", "kind": "must_regex", "pattern": r"\d+"},
+        {"id": "p2", "kind": "must_be_absent",
+         "patterns": [r"大概(是|吧)"]}]})
+    engR4.提交作答("RQ5", "过程含 42 与 43，无含糊措辞")
+    ok_r4 = ok_r4 and engR4.判分("RQ5")["verdict"] == "PASS" and engR4.verify_ledger()
+    check("合法正则封印判分全链路不受影响（v0.4.5）", ok_r4)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
