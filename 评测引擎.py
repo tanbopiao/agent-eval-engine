@@ -28,9 +28,10 @@ import json
 import math
 import re
 import sys
+import copy
 from datetime import datetime
 
-__version__ = "0.4.0"
+__version__ = "0.4.2"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -247,6 +248,11 @@ class 评测引擎:
         except Exception:
             raise ValueError("判分模型备注无法规范化序列化（%s），拒绝建场"
                              % type(judge_note).__name__)
+        # v0.4.2：备注深拷贝入账（浅拷贝泄漏可变引用族）——备注可为任意可序列化
+        # 对象（含 dict/list），按引用存留并随 ENGINE_INIT 入链时，建场方持有同一
+        # 引用即可在入链后原地私改，验链重算哈希与入链哈希错位，整链报篡改——
+        # 无辜调用方一次普通改写就毒化审计链，且与真实篡改不可分辨。
+        judge_note = copy.deepcopy(judge_note)
         self.judge = {
             "name": judge_name,
             "version": judge_version,
@@ -589,6 +595,14 @@ class 评测引擎:
                 "题号": 题号, "reason": "unserializable", "detail": str(e)})
             raise ValueError(
                 "作答无法规范化序列化（%s: %s），拒绝受答" % (type(e).__name__, e))
+        # v0.4.2：元数据深拷贝入账（浅拷贝泄漏可变引用族，constraint-runtime
+        # 0.7.1 get_request 同款）——0.3.3 只前置核可序列化，元数据仍按引用存留，
+        # 且是唯一被调用方对象直接随台账载荷入链的字段（作答/题面/判据仅哈希入链，
+        # 篡改由封印/作答复核当场现形，链哈希不受污染）。提交方持有同一引用即可
+        # 在入链后原地私改：验链重算哈希与入链哈希错位，整链报篡改——无辜调用方
+        # 一次普通改写就毒化审计链，与真实篡改不可分辨；内存记录与台账元数据
+        # 亦静默错位。深拷贝收口后入账快照与外部引用脱钩。
+        元数据规范 = copy.deepcopy(元数据规范)
         record = {
             "答案": 答案,
             "答案哈希": 答案哈希,

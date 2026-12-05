@@ -1108,3 +1108,35 @@ class 标识通道契约回归(unittest.TestCase):
         eng.提交作答("Q1", "2")
         self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
         self.assertTrue(eng.verify_ledger())
+
+    def test_元数据提交后私改不毒化验链(self):
+        # v0.4.2：元数据深拷贝入账——提交方持有同一引用原地私改，不得毒化哈希链
+        eng = _make_engine()
+        eng.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+        meta = {"source": "api", "trace": "abc"}
+        eng.提交作答("Q1", "2", meta)
+        self.assertTrue(eng.verify_ledger())
+        meta["trace"] = "MUTATED"
+        self.assertTrue(eng.verify_ledger())
+        self.assertNotEqual(eng.answers["Q1"]["元数据"]["trace"], "MUTATED")
+
+    def test_元数据入账快照与外部引用脱钩(self):
+        eng = _make_engine()
+        eng.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+        meta = {"k": "v", "nested": {"x": 1}}
+        eng.提交作答("Q1", "2", meta)
+        self.assertIsNot(eng.answers["Q1"]["元数据"], meta)
+        meta["nested"]["x"] = 999
+        self.assertEqual(eng.answers["Q1"]["元数据"]["nested"]["x"], 1)
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_判分模型备注私改不毒化验链(self):
+        # v0.4.2：备注同构面深拷贝——dict 备注随 ENGINE_INIT 入链后原地私改，
+        # 验链不得报篡改
+        note = {"config": "v1"}
+        eng = 评测引擎("judge-x", "v1", note)
+        self.assertTrue(eng.verify_ledger())
+        note["config"] = "MUTATED"
+        self.assertTrue(eng.verify_ledger())
+        self.assertNotEqual(eng.judge["note"]["config"], "MUTATED")
