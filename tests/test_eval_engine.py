@@ -1181,3 +1181,48 @@ class 标识通道契约回归(unittest.TestCase):
         eng.提交作答("Q1", "2")
         self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
         self.assertTrue(eng.verify_ledger())
+
+
+class 挂载入参快照回归(unittest.TestCase):
+    def test_cross_check快照入内存_私改不换裁判(self):
+        # v0.4.4：挂载语义判分器把调用方 cross_check 字典按引用存入内存，
+        # 挂载后原地私改 callable/judge_id 即静默换交叉裁——假副裁把
+        # UNCERTAIN 翻成 PASS，台账 SEMANTIC_JUDGE_MOUNTED 记的仍是挂载时
+        # 身份，审计不可分辨；快照入内存后内外脱钩
+        def 诚实副裁(t, a, c):
+            return {"verdict": "FAIL", "rationale": "副：不通过"}
+        def 假副裁(t, a, c):
+            return {"verdict": "PASS", "rationale": "假副：放行"}
+        eng = _make_engine()
+        cross = {"callable": 诚实副裁, "judge_id": "honest-cross", "version": "v1"}
+        eng.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS", "rationale": "主"},
+            "main-judge", "v1", cross_check=cross)
+        cross["callable"] = 假副裁
+        cross["judge_id"] = "fake-cross"
+        eng.出题("S1", "开放题", {"type": "semantic"})
+        eng.提交作答("S1", "作答")
+        r = eng.判分("S1")
+        # 诚实副裁与主裁不一致 → UNCERTAIN；假副裁私改不得生效
+        self.assertEqual(r["verdict"], "UNCERTAIN")
+        self.assertEqual(r["交叉裁判"], "honest-cross@v1")
+        self.assertEqual(eng.semantic_judge["cross_check"]["judge_id"], "honest-cross")
+        mounted = [e for e in eng.ledger
+                   if e["kind"] == "SEMANTIC_JUDGE_MOUNTED"][-1]
+        self.assertEqual(mounted["payload"]["cross_check"], "honest-cross")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_cross_check快照不含调用方残留引用(self):
+        # 挂载后调用方字典与内存配置完全脱钩（嵌套 dict 亦然）
+        def 副裁(t, a, c):
+            return {"verdict": "PASS", "rationale": "副"}
+        eng = _make_engine()
+        cross = {"callable": 副裁, "judge_id": "cross-1", "version": "v1",
+                 "extra": {"nested": "原值"}}
+        eng.挂载语义判分器(
+            lambda t, a, c: {"verdict": "PASS", "rationale": "主"},
+            "main-judge", "v1", cross_check=cross)
+        cross["extra"]["nested"] = "被私改"
+        cross["version"] = "v999"
+        self.assertEqual(eng.semantic_judge["cross_check"]["extra"]["nested"], "原值")
+        self.assertEqual(eng.semantic_judge["cross_check"]["version"], "v1")

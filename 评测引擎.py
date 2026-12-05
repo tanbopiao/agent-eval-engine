@@ -31,7 +31,7 @@ import sys
 import copy
 from datetime import datetime
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -775,7 +775,13 @@ class 评测引擎:
             "callable": judge_callable,
             "judge_id": judge_id,
             "version": judge_version,
-            "cross_check": cross_check,  # {"callable":..., "judge_id":..., "version":...}
+            # v0.4.4：cross_check 深拷贝入内存（浅引用入参侧，0.4.2 元数据入账
+            # 同族、0.4.3 读出口快照出户镜像）——此前调用方传入的 cross_check
+            # 字典按引用存留，调用方持有同一引用可在挂载后原地私改 callable/
+            # judge_id/version：假交叉裁静默翻转判分（UNCERTAIN→PASS），台账
+            # SEMANTIC_JUDGE_MOUNTED 记的仍是挂载时身份，审计不可分辨。快照
+            # 入内存后内外脱钩，换交叉裁判只能走显式重挂（重挂拒绝留痕）。
+            "cross_check": copy.deepcopy(cross_check) if cross_check else None,
         }
         self._append("SEMANTIC_JUDGE_MOUNTED", {
             "judge_id": judge_id, "version": judge_version,

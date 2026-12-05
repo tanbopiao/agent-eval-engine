@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 许可证由 AGPL-3.0 调整为 Apache-2.0（版权持有人唯一，重许可合规）。
 - 标题移除「骨架版」字样。
 
+## [0.4.4] - 2026-12-05
+
+### Fixed
+- 挂载入参侧浅引用收口（浅引用族第八落点，0.4.2 元数据入账同族、0.4.3 读出口快照出户镜像）：挂载语义判分器此前把调用方传入的 cross_check 字典按引用存入内存，调用方持有同一引用可在挂载后原地私改 callable/judge_id/version——假交叉裁静默翻转判分（主裁 PASS＋诚实副裁 FAIL 本应 UNCERTAIN，私改后翻成 PASS），台账 SEMANTIC_JUDGE_MOUNTED 记的仍是挂载时身份，审计不可分辨。挂载即 copy.deepcopy 快照入内存，内外脱钩，换交叉裁判只能走显式重挂（重挂拒绝留痕）。
+- 新增回归 2 例；复现脚本 4/4→0/4，pytest 107/107 全绿。
+
 ## [0.4.3] - 2026-12-05
 
 ### Fixed
