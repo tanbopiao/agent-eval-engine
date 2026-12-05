@@ -675,6 +675,17 @@ class 评测引擎:
                 "reason": "invalid_identifier"})
             raise ValueError(
                 "语义裁判标识 %r 须为字符串（标识通道契约），拒绝挂载" % (judge_id,))
+        # v0.4.1：裁判版本同属挂载身份通道（0.3.7 漏挂载口）——不可序列化版本
+        # 会让挂载半提交（内存已定人而 SEMANTIC_JUDGE_MOUNTED 未入链），重挂
+        # 拒绝路径把操作者困在台账无账的裁判上；非字符串版本随台账入链让
+        # 裁判身份类型失真。契约前置，畸形拒绝入链留痕，内存态不动。
+        if not _valid_identifier(judge_version):
+            self._append("IDENTIFIER_REJECTED", {
+                "channel": "裁判版本", "identifier": repr(judge_version)[:200],
+                "reason": "invalid_identifier"})
+            raise ValueError(
+                "语义裁判版本 %r 须为字符串（标识通道契约），拒绝挂载"
+                % (judge_version,))
         # v0.2.5：挂载即定人——拒绝静默重挂换裁判（中途换裁判会让先前落判与
         # 后续落判不可比，宽松裁判替换严格裁判即变相改分）；交叉裁判与主裁
         # 同源时双模校验失去独立性，一并拒绝。
@@ -695,6 +706,18 @@ class 评测引擎:
                     not callable(cross_check.get("callable")) or \
                     not cross_check.get("judge_id"):
                 raise ValueError("cross_check 须为含 callable 与 judge_id 的对象")
+            # v0.4.1：交叉裁判版本封印即校验（契约错位同族）——此前 version 键
+            # 无契约，缺 version 的交叉裁封印放行、判分才 KeyError 炸（挂载声称
+            # 接受、判分才暴露），与 0.3.6 regex/value 契约错位同族；缺键与非
+            # 字符串版本挂载即拒，拒绝路径入链留痕。
+            if not _valid_identifier(cross_check.get("version")):
+                self._append("SEMANTIC_JUDGE_REJECTED", {
+                    "reason": "invalid_cross_version",
+                    "judge_id": cross_check.get("judge_id"),
+                    "version": repr(cross_check.get("version"))[:200]})
+                raise ValueError(
+                    "交叉裁判版本 %r 须为字符串（标识通道契约），拒绝挂载"
+                    % (cross_check.get("version"),))
             # v0.3.7：交叉裁身份同属标识通道（与主裁同口径）——交叉裁身份会随
             # SEMANTIC_JUDGE_MOUNTED 入链，畸形身份同样制造半提交与拒绝路径二次崩。
             if not _valid_identifier(cross_check["judge_id"]):
@@ -1806,6 +1829,83 @@ def selftest():
                                   "judge-m", "2.0")
     check("无存量挂起时挂载零噪音（v0.4.0）",
           mountedM.get("pending_locked") == 0 and "pending_note" not in mountedM)
+
+    # （v0.4.1）挂载通道身份契约补口：裁判版本与交叉裁版本同入标识通道契约，
+    # 畸形版本挂载即拒＋入链留痕，不半提交、不契约错位到判分才炸
+    engN = 评测引擎("judge-ver", "v1")
+    engN.登记被测对象("subj-ver")
+    nN = len(engN.ledger)
+
+    class _不可序列化版本:
+        def __hash__(self):
+            return 1
+
+    # ① 不可序列化版本：拒绝且内存未挂载（半提交消除），重挂合法版本成功
+    half_ver_ok = False
+    try:
+        engN.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
+                            "judge-n1", _不可序列化版本())
+    except ValueError:
+        half_ver_ok = engN.semantic_judge is None and engN.verify_ledger()
+    except TypeError:
+        half_ver_ok = False
+    check("不可序列化裁判版本拒绝不半提交（v0.4.1）", half_ver_ok)
+    remountN = engN.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
+                                   "judge-n1", "v2")
+    check("半提交消除后重挂合法版本成功（v0.4.1）",
+          remountN.get("judge_id") == "judge-n1" and engN.semantic_judge is not None)
+
+    # ② 非字符串版本：挂载即拒入链 IDENTIFIER_REJECTED（channel 裁判版本），
+    #    不再静默收下入链让裁判身份类型失真
+    engO = 评测引擎("judge-ver2", "v1")
+    engO.登记被测对象("subj-ver2")
+    nO = len(engO.ledger)
+    bad_ver_ok = False
+    try:
+        engO.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
+                            "judge-o1", 123)
+    except ValueError:
+        bad_ver_ok = True
+    check("非字符串裁判版本挂载即拒（v0.4.1）", bad_ver_ok)
+    tracedO = [e for e in engO.ledger[nO:] if e["kind"] == "IDENTIFIER_REJECTED"]
+    check("非字符串版本拒绝入链留痕（v0.4.1）",
+          len(tracedO) == 1 and tracedO[0]["payload"].get("channel") == "裁判版本"
+          and engO.semantic_judge is None)
+
+    # ③ 交叉裁缺 version：挂载即拒入链 SEMANTIC_JUDGE_REJECTED（契约错位消除，
+    #    不再放行到判分才 KeyError 炸）
+    engP = 评测引擎("judge-ver3", "v1")
+    engP.登记被测对象("subj-ver3")
+    nP = len(engP.ledger)
+    bad_cross_ok = False
+    try:
+        engP.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "r"},
+                            "judge-p1", "v1",
+                            cross_check={"callable": lambda t, a, c: {"verdict": "PASS", "rationale": "y"},
+                                         "judge_id": "judge-p2"})
+    except ValueError:
+        bad_cross_ok = engP.semantic_judge is None
+    except KeyError:
+        bad_cross_ok = False
+    check("交叉裁缺版本挂载即拒不裸崩（v0.4.1）", bad_cross_ok)
+    tracedP = [e for e in engP.ledger[nP:] if e["kind"] == "SEMANTIC_JUDGE_REJECTED"]
+    check("交叉裁缺版本拒绝入链留痕（v0.4.1）",
+          len(tracedP) == 1 and tracedP[0]["payload"].get("reason") == "invalid_cross_version")
+    check("版本契约留痕后验链通过（v0.4.1）", engP.verify_ledger())
+
+    # ④ 合法版本＋合法交叉裁：挂载与双模判分不受契约影响
+    engQ = 评测引擎("judge-ver4", "v1")
+    engQ.登记被测对象("subj-ver4")
+    engQ.出题("Q1", "语义题面", {"type": "semantic"})
+    engQ.提交作答("Q1", "作答")
+    engQ.挂载语义判分器(lambda t, a, c: {"verdict": "PASS", "rationale": "主裁正常"},
+                        "judge-q1", "v1",
+                        cross_check={"callable": lambda t, a, c: {"verdict": "PASS", "rationale": "副裁一致"},
+                                     "judge_id": "judge-q2", "version": "v1"})
+    rq = engQ.判分("Q1")
+    check("合法版本挂载双模判分不受影响（v0.4.1）",
+          rq["verdict"] == "PASS" and rq.get("交叉裁判") == "judge-q2@v1"
+          and engQ.verify_ledger())
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:

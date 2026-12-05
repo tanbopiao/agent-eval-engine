@@ -11,6 +11,7 @@ python3 -m unittest discover -s tests -t .    # 仓库根目录下运行
 
 | 日期 | 触发改动 | 回归结论 |
 | --- | --- | --- |
+| 2026-12-05 | v0.4.1 挂载通道身份契约补口（0.3.7 标识契约漏挂载口）：挂载语义判分器的 judge_version 传不可序列化对象时 _append 台账裸崩 TypeError，但 self.semantic_judge 已赋值——半提交（内存已挂载、SEMANTIC_JUDGE_MOUNTED 零留痕），且重挂被「已挂载」拒绝，操作者被困在台账无账的裁判上；judge_version 传非字符串（如 123）被静默收下入链，裁判身份类型失真；cross_check 缺 version 键挂载放行、判分时拼「交叉裁判」字段才 KeyError 炸（契约错位，与 0.3.6 regex/value 同族）。修复为版本同入标识通道契约：judge_version 畸形挂载即拒入链 IDENTIFIER_REJECTED（channel=裁判版本），交叉裁 version 封印即校验、畸形挂载即拒入链 SEMANTIC_JUDGE_REJECTED（reason=invalid_cross_version），两处契约均在内存赋值之前，半提交与契约错位消除 | 复现脚本修复前 4/4 HIT 修复后 0/4 封堵（半提交消除、重挂合法版本成功），自测 111/111＋单测 99 全绿 |
 | 2026-12-05 | v0.4.0 挂载生效范围零回传破口：无裁判时语义题判分以 PENDING_SEMANTIC 落判（挂起也是落判），此后挂载语义判分器虽成功，存量挂起题被「已落判拒绝重判」纪律永久锁死（重判须新开实例），挂载回传与台账对「N 题已死锁」零提示——操作者以为语义题从此可判（操作成功但生效范围零回传，重置型操作零回传的镜像变体）；修复为挂载即统计在场存量挂起题，SEMANTIC_JUDGE_MOUNTED 入链携带 pending_locked 计数＋题号封顶 20，挂载返回值携带 pending_locked 与 pending_note，无存量挂起零噪音；防重判覆盖纪律保持不变（死锁须可见而非解除） | 复现脚本修复前 3/3 HIT 修复后死锁可见（零回传 2/2 封堵），自测 103/103＋单测 99 全绿 |
 | 2026-12-03 | v0.2.7 确定性判分类型防线：容器作答（list/dict）让 contains/not_contains 的 in 从子串扫描退化为元素/键相等判断，not_contains 违禁词闸被换皮作答整体绕过——非字符串作答确定性判分一律拒绝（criterion_error 入链响亮失败），语义题容器作答契约不变 | 41 例全绿（自测 48/48） |
 | 2026-12-03 | v0.2.6 作答哈希复核：作答对象按引用存留，提交后原地私改（可变作答）判分照常消费改过的答案而台账作证原哈希——判分前重算作答哈希与受答记录比对，失合拒绝（answer_mismatch）入链；顺带补齐出题/受答不可序列化对象的拒绝路径入链（SEAL_REJECTED / ANSWER_REJECTED reason=unserializable） | 37 例全绿（自测 48/48） |
