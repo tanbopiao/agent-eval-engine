@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 许可证由 AGPL-3.0 调整为 Apache-2.0（版权持有人唯一，重许可合规）。
 - 标题移除「骨架版」字样。
 
+## [0.4.3] - 2026-12-05
+
+### Fixed
+- 读出口浅引用族收口（constraint-runtime 0.7.1 get_request 同款）：三个返回口此前直接返回内部可变对象引用——①挂载语义判分器返回裁判配置引用，调用方原地私改 `callable` 即静默换裁判，假裁判结果以真裁判身份入账（台账 SCORED 身份不变，审计不可分辨）；②判分返回内部结果引用，私改 `verdict` 即令报告摘要与台账 SCORED 静默错位（报告 PASS、台账 FAIL，验链全绿零痕迹）；③出题返回的封印回执与内存封印记录同一引用，私改回执哈希即改写封印失合防线本身。三口统一 `copy.deepcopy` 快照出户，内外脱钩。
+- 新增回归 3 例；复现脚本 2/2→0/2，pytest 105/105 全绿。
+
 ## [0.4.2] - 2026-12-05
 
 ### Fixed

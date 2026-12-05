@@ -31,7 +31,7 @@ import sys
 import copy
 from datetime import datetime
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -553,7 +553,11 @@ class 评测引擎:
             "题号": 题号, "题面哈希": sealed["题面哈希"], "判据哈希": sealed["判据哈希"],
             "判据类型": 判据["type"],
         })
-        return sealed
+        # v0.4.3：封印回执深拷贝出户（读出口浅引用族，constraint-runtime 0.7.1
+        # get_request 同款）——sealed 同时是内存封印记录的同一引用，调用方持
+        # 返回值原地私改哈希即改写封印防线本身（改题面后同步改回执哈希可绕过
+        # 封印失合校验），快照出户后内外脱钩。
+        return copy.deepcopy(sealed)
 
     # ---------- 受控作答 ----------
     def 提交作答(self, 题号, 答案, 元数据=None):
@@ -785,7 +789,11 @@ class 评测引擎:
                 "在场 %d 题已按 PENDING_SEMANTIC 落判，本裁判无法对其重判"
                 "（已落判拒绝覆盖；复评须新开评测实例）：%s"
                 % (len(pending_locked), ", ".join(pending_locked[:20])))
-        return self.semantic_judge
+        # v0.4.3：裁判配置快照出户（读出口浅引用族）——此前返回内部配置同一
+        # 引用，调用方持返回值原地私改 callable 即静默换裁判：后续判分用假
+        # 裁判执行，台账 SCORED 仍以挂载时登记的裁判身份入账（审计不可分辨）。
+        # 快照出户后内外脱钩，换裁判只能走显式重挂（重挂拒绝留痕）。
+        return copy.deepcopy(self.semantic_judge)
 
     def _run_semantic(self, 题号, 题面, 答案, 判据):
         cfg = self.semantic_judge
@@ -976,7 +984,11 @@ class 评测引擎:
             "题号": 题号, "verdict": result["verdict"],
             "level": result["level"], "判分模型": result["判分模型"],
         })
-        return result
+        # v0.4.3：判分结果快照出户（读出口浅引用族）——此前返回内部结果同一
+        # 引用，调用方持返回值原地私改 verdict 即令报告摘要与台账 SCORED 静默
+        # 错位（报告说 PASS、台账记 FAIL，验链全绿零痕迹）。快照出户后内外
+        # 脱钩，报告与台账口径恒一致。
+        return copy.deepcopy(result)
 
     # ---------- 报告 ----------
     def 台账事件统计(self):

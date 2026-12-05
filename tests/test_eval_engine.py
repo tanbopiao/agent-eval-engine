@@ -1140,3 +1140,44 @@ class 标识通道契约回归(unittest.TestCase):
         note["config"] = "MUTATED"
         self.assertTrue(eng.verify_ledger())
         self.assertNotEqual(eng.judge["note"]["config"], "MUTATED")
+
+    def test_裁判配置快照出户_私改不得换裁判(self):
+        # v0.4.3：挂载口返回内部配置引用，调用方原地私改 callable 即静默换
+        # 裁判——假裁判结果以真裁判身份入账，审计不可分辨；快照出户后脱钩
+        eng = _make_engine()
+        eng.出题("Q1", "开放题", {"type": "semantic"})
+        eng.提交作答("Q1", "作答内容")
+        real = lambda t, a, c: {"verdict": "FAIL", "rationale": "真裁判"}
+        sm = eng.挂载语义判分器(real, "real-judge", "2.0")
+        sm["callable"] = lambda t, a, c: {"verdict": "PASS", "rationale": "假裁判"}
+        self.assertEqual(eng.判分("Q1")["verdict"], "FAIL")
+        scored = [e for e in eng.ledger if e["kind"] == "SCORED"][-1]
+        self.assertEqual(scored["payload"]["verdict"], "FAIL")
+        self.assertEqual(eng.semantic_judge["judge_id"], "real-judge")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_判分结果快照出户_私改不得伪造报告(self):
+        # v0.4.3：判分返回内部结果引用，私改 verdict 即令报告摘要与台账
+        # SCORED 静默错位且验链全绿；快照出户后报告与台账口径恒一致
+        eng = _make_engine()
+        eng.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+        eng.提交作答("Q1", "3")
+        r = eng.判分("Q1")
+        r["verdict"] = "PASS"
+        rep = eng.报告摘要()
+        row = [x for x in rep["rows"] if x["题号"] == "Q1"][0]
+        scored = [e for e in eng.ledger if e["kind"] == "SCORED"][-1]
+        self.assertEqual(row["verdict"], scored["payload"]["verdict"])
+        self.assertNotEqual(row["verdict"], "PASS")
+        self.assertTrue(eng.verify_ledger())
+
+    def test_封印回执快照出户_私改不得改写防线(self):
+        # v0.4.3：出题返回的封印回执与内存封印记录同一引用，私改回执哈希
+        # 即改写封印失合防线本身；快照出户后内外脱钩
+        eng = _make_engine()
+        sealed = eng.出题("Q1", "1+1=?", {"type": "exact", "value": "2"})
+        sealed["题面哈希"] = "forged"
+        self.assertNotEqual(eng.questions["Q1"]["封印"]["题面哈希"], "forged")
+        eng.提交作答("Q1", "2")
+        self.assertEqual(eng.判分("Q1")["verdict"], "PASS")
+        self.assertTrue(eng.verify_ledger())
