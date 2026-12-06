@@ -90,9 +90,46 @@ def _strip_regex_literals(pattern):
     return code
 
 
+def _alternation_overlap(body):
+    """顶层交替分支首 token 重叠保守近似（v0.4.6）。
+
+    入参 body 为 _strip_regex_literals 剥离后的裸结构（转义与字符类已移除）。
+    分支按括号深度 0 的 `|` 切分；首 token 取组或单字符。任两分支首 token
+    相同即判危险；空分支（原分支以转义/字符类开头被剥离，如 \\w、[a-z]）与
+    任意分支都可能重叠，存在即保守判危险。宁拒勿挂，与 0.4.5 同原则。
+    """
+    branches, depth, cur = [], 0, []
+    for ch in body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        if ch == "|" and depth == 0:
+            branches.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    branches.append("".join(cur))
+    if len(branches) < 2:
+        return False
+    toks = []
+    for b in branches:
+        b = b.strip()
+        if not b:
+            return True    # 宽类/字符类首 token 被剥离，与任意分支可能重叠
+        toks.append("(:") if b[0] == "(" else toks.append(b[0])
+    return len(toks) != len(set(toks))
+
+
 def _regex_dangerous(pattern):
-    """平衡括号扫描：量词化组内再含量词且组外为无界量词 → 灾难性回溯必要结构。"""
-    code = _strip_regex_literals(pattern).replace("(?", "(%")  # 防 (?...) 前缀误判为组
+    """平衡括号扫描：无界量词化组内再含量词或交替重叠 → 灾难性回溯必要结构。
+
+    v0.4.6 补交替重叠族：(a|aa)+ 类形态组内无任何量词字符，嵌套量词扫描
+    漏网，实测 34 个不匹配字符即 >20s 挂死（ReDoS 同族第二形态）。另将
+    (?: 非捕获组归一为 ( 参与扫描。已知残留：分支首 token 不同但可达重叠
+    的形态（如 (ab|ba)+）不在闸内，由 pattern 长度上限与列表上限兜底。
+    """
+    code = _strip_regex_literals(pattern).replace("(?:", "(").replace("(?", "(%")
     stack = []
     for i, ch in enumerate(code):
         if ch == "(":
@@ -101,9 +138,11 @@ def _regex_dangerous(pattern):
             start = stack.pop()
             body = code[start + 1:i]
             # 组后紧跟无界量词（* + {n,}）才构成回溯放大；? 与 {n} 有界不在此列
-            if re.match(r"\s*(?:\*|\+|\{\d*,\})", code[i + 1:]) and \
-                    re.search(r"[+*?]|\{\d", body):
-                return True
+            if re.match(r"\s*(?:\*|\+|\{\d*,\})", code[i + 1:]):
+                if re.search(r"[+*?]|\{\d", body):
+                    return True
+                if _alternation_overlap(body):
+                    return True
     return False
 
 
@@ -2108,6 +2147,38 @@ def selftest():
     engR4.提交作答("RQ5", "过程含 42 与 43，无含糊措辞")
     ok_r4 = ok_r4 and engR4.判分("RQ5")["verdict"] == "PASS" and engR4.verify_ledger()
     check("合法正则封印判分全链路不受影响（v0.4.5）", ok_r4)
+
+    # （v0.4.6）交替重叠族收口：(a|aa)+ 组内无任何量词字符，0.4.5 嵌套量词
+    # 扫描漏网，实测 34 个不匹配字符即 >20s 挂死——ReDoS 同族第二形态
+    # ⑤ 顶层 regex 判据：交替重叠正则封印即拒，入链留痕
+    engR5 = 评测引擎("judge-redos5", "1.0")
+    engR5.登记被测对象("subj-r5")
+    nR5 = len(engR5.ledger)
+    seal_r5_ok = False
+    try:
+        engR5.出题("RQ6", "题面", {"type": "regex", "pattern": "(a|aa)+$"})
+    except ValueError:
+        tracedR5 = [e for e in engR5.ledger[nR5:]
+                    if e["kind"] == "SEAL_REJECTED"
+                    and e["payload"].get("reason") == "regex_backtracking_risk"]
+        seal_r5_ok = len(tracedR5) == 1 and "RQ6" not in engR5.questions
+    check("交替重叠正则封印即拒不入册（v0.4.6）", seal_r5_ok)
+
+    # ⑥ 非捕获组同族：(?:a|aa)+ 归一后同样拦截
+    seal_r6_ok = False
+    try:
+        engR5.出题("RQ7", "题面", {"type": "regex", "pattern": "(?:a|aa)+$"})
+    except ValueError:
+        seal_r6_ok = "RQ7" not in engR5.questions
+    check("非捕获组交替重叠封印即拒（v0.4.6）", seal_r6_ok)
+
+    # ⑦ 合法交替放行：分支首 token 无重叠的量化交替不受影响
+    engR7 = 评测引擎("judge-redos7", "1.0")
+    engR7.登记被测对象("subj-r7")
+    engR7.出题("RQ8", "题面", {"type": "regex", "pattern": "(cat|dog)+s"})
+    engR7.提交作答("RQ8", "cats dogs cats")
+    ok_r7 = engR7.判分("RQ8")["verdict"] == "PASS" and engR7.verify_ledger()
+    check("无重叠交替量化正则不受影响（v0.4.6）", ok_r7)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
