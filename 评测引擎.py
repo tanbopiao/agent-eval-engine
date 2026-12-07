@@ -31,7 +31,7 @@ import sys
 import copy
 from datetime import datetime
 
-__version__ = "0.4.5"
+__version__ = "0.4.7"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -121,12 +121,37 @@ def _alternation_overlap(body):
     return len(toks) != len(set(toks))
 
 
+def _alternation_overlap_deep(body):
+    """嵌套下探的交替重叠检查（v0.4.7）。
+
+    0.4.6 只查量词化组 body 深度 0 的交替——重叠交替藏进嵌套内层组时漏网：
+    外层 body 不含量词字符（嵌套量词规则漏），顶层交替首 token 为组记号
+    （(a|aa) 记 "(:"）与兄弟分支不重叠（交替重叠规则漏），实测 ((a|aa))+$
+    30 个不匹配字符即 0.36s 指数回溯（ReDoS 同族第三形态）。修法：当前层
+    深度 0 交替照查，再对每个嵌套组 body 递归下探——内层重叠被外层无界
+    量词同等放大。宁拒勿挂，与 0.4.5/0.4.6 同原则。
+    """
+    if _alternation_overlap(body):
+        return True
+    stack = []
+    for i, ch in enumerate(body):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            inner = body[start + 1:i]
+            if inner and _alternation_overlap_deep(inner):
+                return True
+    return False
+
+
 def _regex_dangerous(pattern):
     """平衡括号扫描：无界量词化组内再含量词或交替重叠 → 灾难性回溯必要结构。
 
     v0.4.6 补交替重叠族：(a|aa)+ 类形态组内无任何量词字符，嵌套量词扫描
     漏网，实测 34 个不匹配字符即 >20s 挂死（ReDoS 同族第二形态）。另将
-    (?: 非捕获组归一为 ( 参与扫描。已知残留：分支首 token 不同但可达重叠
+    (?: 非捕获组归一为 ( 参与扫描。v0.4.7 补嵌套层漏网：交替重叠检查换用
+    嵌套下探版（((a|aa))+ 族）。已知残留：分支首 token 不同但可达重叠
     的形态（如 (ab|ba)+）不在闸内，由 pattern 长度上限与列表上限兜底。
     """
     code = _strip_regex_literals(pattern).replace("(?:", "(").replace("(?", "(%")
@@ -141,7 +166,7 @@ def _regex_dangerous(pattern):
             if re.match(r"\s*(?:\*|\+|\{\d*,\})", code[i + 1:]):
                 if re.search(r"[+*?]|\{\d", body):
                     return True
-                if _alternation_overlap(body):
+                if _alternation_overlap_deep(body):
                     return True
     return False
 
@@ -2179,6 +2204,39 @@ def selftest():
     engR7.提交作答("RQ8", "cats dogs cats")
     ok_r7 = engR7.判分("RQ8")["verdict"] == "PASS" and engR7.verify_ledger()
     check("无重叠交替量化正则不受影响（v0.4.6）", ok_r7)
+
+    # （v0.4.7）嵌套层藏交替重叠收口：重叠交替藏进量词化组的嵌套内层组，
+    # 外层 body 无量词字符（嵌套量词规则漏）、顶层交替首 token 为组记号
+    # 不重叠（0.4.6 交替闸漏）——实测 ((a|aa))+$ 30 字符即 0.36s 指数回溯
+    # ⑧ 嵌套藏交替封印即拒，入链留痕
+    engR8 = 评测引擎("judge-redos8", "1.0")
+    engR8.登记被测对象("subj-r8")
+    nR8 = len(engR8.ledger)
+    seal_r8_ok = False
+    try:
+        engR8.出题("RQ9", "题面", {"type": "regex", "pattern": "((a|aa))+$"})
+    except ValueError:
+        tracedR8 = [e for e in engR8.ledger[nR8:]
+                    if e["kind"] == "SEAL_REJECTED"
+                    and e["payload"].get("reason") == "regex_backtracking_risk"]
+        seal_r8_ok = len(tracedR8) == 1 and "RQ9" not in engR8.questions
+    check("嵌套层藏交替重叠封印即拒（v0.4.7）", seal_r8_ok)
+
+    # ⑨ 混合嵌套同族：((a|ab)|b)+ 顶层与内层均无可判重叠首 token，同样拦截
+    seal_r9_ok = False
+    try:
+        engR8.出题("RQ10", "题面", {"type": "regex", "pattern": "((a|ab)|b)+$"})
+    except ValueError:
+        seal_r9_ok = "RQ10" not in engR8.questions
+    check("混合嵌套藏交替封印即拒（v0.4.7）", seal_r9_ok)
+
+    # ⑩ 无重叠嵌套放行：内层交替分支首 token 无重叠的量化嵌套不受影响
+    engR9 = 评测引擎("judge-redos9", "1.0")
+    engR9.登记被测对象("subj-r9")
+    engR9.出题("RQ11", "题面", {"type": "regex", "pattern": "(x(cat|dog)s)+"})
+    engR9.提交作答("RQ11", "xcats xdogs")
+    ok_r10 = engR9.判分("RQ11")["verdict"] == "PASS" and engR9.verify_ledger()
+    check("无重叠嵌套量化正则不受影响（v0.4.7）", ok_r10)
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:

@@ -1226,3 +1226,32 @@ class 挂载入参快照回归(unittest.TestCase):
         cross["version"] = "v999"
         self.assertEqual(eng.semantic_judge["cross_check"]["extra"]["nested"], "原值")
         self.assertEqual(eng.semantic_judge["cross_check"]["version"], "v1")
+
+    def test_嵌套层藏交替重叠拒绝封印(self):
+        """v0.4.7：重叠交替藏进量词化组的嵌套内层（((a|aa))+$ 族）封印即拒。
+
+        0.4.6 交替闸只查量词化组 body 深度 0 的交替——外层 body 不含量词
+        字符（嵌套量词规则漏）、顶层交替首 token 为组记号不重叠（交替闸漏），
+        实测 30 个不匹配字符即 0.36s 指数回溯。"""
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", "题面", {"type": "regex", "pattern": "((a|aa))+$"})
+        rej = [e for e in eng.ledger if e["kind"] == "SEAL_REJECTED"][-1]
+        self.assertEqual(rej["payload"]["reason"], "regex_backtracking_risk")
+        self.assertNotIn("Q1", eng.questions)
+
+    def test_混合嵌套藏交替重叠拒绝封印(self):
+        """v0.4.7 同族：((a|ab)|b)+ 顶层与内层首 token 均无可判重叠，同样拦截。"""
+        eng = _make_engine()
+        with self.assertRaises(ValueError):
+            eng.出题("Q1", "题面", {"type": "regex", "pattern": "((a|ab)|b)+$"})
+        self.assertNotIn("Q1", eng.questions)
+
+    def test_无重叠嵌套量化正则不受影响(self):
+        """v0.4.7：内层交替分支首 token 无重叠的量化嵌套照常封印判分。"""
+        eng = _make_engine()
+        eng.出题("Q1", "题面", {"type": "regex", "pattern": "(x(cat|dog)s)+"})
+        eng.提交作答("Q1", "xcats xdogs")
+        r = eng.判分("Q1")
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertTrue(eng.verify_ledger())
