@@ -29,9 +29,11 @@ import math
 import re
 import sys
 import copy
+import time
+from dataclasses import dataclass
 from datetime import datetime
 
-__version__ = "0.4.7"
+__version__ = "0.5.0"
 
 # 判分级联层级
 LEVEL_DETERMINISTIC = "deterministic"
@@ -1387,6 +1389,182 @@ def 双轨聚合(结果分, 过程分):
     }
 
 
+# ==================== v0.5.0：认知内核算子组与五维评分 ====================
+# 收编自《LLM 只是嘴巴，谁来当大脑？——分层数字孪生的认知内核设计与测评基准》
+# （火斗云智白皮书库编号 151，https://huodouai.com/whitepaper/cognitive-kernel-digital-twin.html）。
+# 三条结构性约束落成代码：内核独占写入口、表达层结构上无法回写（无写方法，
+# 越权即 AttributeError）、渲染文本中的数值必须能在证据原文里找到。
+# 五维加权评分沿用白皮书公开基准：真值保真 0.40 / 时序因果 0.30 / 稳态决策 0.15 /
+# 联邦协同 0.10 / 幻觉隔离 0.05；综合分 ≥90 稳态达标、≥80 自治推进、<80 触发复核。
+
+@dataclass(frozen=True)
+class 认知事实:
+    """一条被记录的事实。冻结不可变，避免被就地改写。"""
+    fid: str
+    text: str
+    ts: float
+    tags: tuple = ()
+
+
+@dataclass(frozen=True)
+class 因果边:
+    """因果边。cause → effect，strength 为因果强度。"""
+    cause: str
+    effect: str
+    strength: float = 1.0
+    evidence: tuple = ()
+
+
+@dataclass(frozen=True)
+class 结论:
+    """内核给出的结论。带证据编号，供校验与追溯，不带任何可写句柄。"""
+    answer: str
+    evidence_ids: tuple
+    confidence: float
+
+
+class 认知内核:
+    """认知层。唯一能写状态的地方（收编自白皮书第 8 节算子）。"""
+
+    def __init__(self):
+        self._facts = {}
+        self._edges = []
+
+    def record(self, text, fid=None, tags=()):
+        fid = fid or "F%03d" % (len(self._facts) + 1)
+        self._facts[fid] = 认知事实(fid=fid, text=text, ts=time.time(), tags=tuple(tags))
+        return fid
+
+    def link(self, cause, effect, strength=1.0, evidence=()):
+        self._edges.append(因果边(cause, effect, strength, tuple(evidence)))
+        return len(self._edges)
+
+    def timeline(self, tag=None):
+        items = [f for f in self._facts.values() if tag is None or tag in f.tags]
+        return sorted(items, key=lambda f: f.ts)
+
+    def causal_path(self, target, max_depth=3):
+        """从结果反向回溯因果链。返回 [(cause, effect, strength), ...]。"""
+        paths, frontier, depth = [], [(target, [])], 0
+        while frontier and depth < max_depth:
+            nxt = []
+            for node, acc in frontier:
+                for e in self._edges:
+                    if e.effect == node:
+                        paths.append((e.cause, e.effect, e.strength))
+                        nxt.append((e.cause, acc + [e.cause]))
+            frontier, depth = nxt, depth + 1
+        return paths
+
+    def conclude(self, query, evidence_tag=None):
+        """根据查询与证据推出结论。证据不足时 confidence 明确给低，不假装确定。"""
+        ev = self.timeline(evidence_tag)
+        if not ev:
+            return 结论(answer="材料中未提供相关依据，无法给出结论。",
+                        evidence_ids=(), confidence=0.0)
+        hits = [f for f in ev if query in f.text]
+        base = hits or ev[-1:]
+        conf = round(min(1.0, 0.4 + 0.2 * len(base)), 2)
+        return 结论(answer="依据已记录的事实：" + "；".join(f.text for f in base),
+                    evidence_ids=tuple(f.fid for f in base), confidence=conf)
+
+
+class 表达层:
+    """表达层。只接收 结论，不持有内核引用，结构上没有回写能力。"""
+
+    def render(self, conclusion):
+        if not isinstance(conclusion, 结论):
+            raise TypeError("表达层只接受 结论 对象")
+        if not conclusion.evidence_ids:
+            return conclusion.answer
+        return "%s（依据 %d 条记录，置信度 %s）" % (
+            conclusion.answer, len(conclusion.evidence_ids), conclusion.confidence)
+
+
+class 一致性闸:
+    """输出一致性校验。渲染文本里出现的数字，必须在证据原文中出现过。
+
+    关键边界（白皮书自测抓出的真实缺陷）：元信息（依据条数、置信度）是渲染时
+    追加的，不属于结论正文，必须先剥离，否则其自带数字会被误判为无依据数值。
+    """
+
+    NUM = re.compile(r"\d+(?:\.\d+)?")
+    META = re.compile(r"[（(]依据\s*\d+\s*条记录[，,]\s*置信度\s*[\d.]+[）)]")
+
+    @classmethod
+    def verify(cls, rendered, conclusion, facts):
+        body = cls.META.sub("", rendered)
+        ev_text = " ".join(facts[fid].text for fid in conclusion.evidence_ids if fid in facts)
+        nums_out = set(cls.NUM.findall(body))
+        nums_ev = set(cls.NUM.findall(ev_text))
+        orphans = [n for n in nums_out if n not in nums_ev]
+        if orphans:
+            return False, "结论正文出现证据中不存在的数值：%s" % orphans
+        return True, "结论数值均可溯源"
+
+
+# 白皮书第 7 节五维加权基准（公开定版口径，权重不开放自定义）。
+COG_KERNEL_WEIGHTS = {"真值保真": 0.40, "时序因果": 0.30, "稳态决策": 0.15,
+                      "联邦协同": 0.10, "幻觉隔离": 0.05}
+
+
+def 五维评分(维度分):
+    """五维加权聚合与分级判定。维度分为五维 0-1 分数字典；缺维/越界 fail-closed。
+
+    返回 {"加权综合"(0-1), "综合分"(0-100), "分级"}；分级：≥90 稳态达标、
+    ≥80 自治推进、<80 触发复核（白皮书第 7 节分级判定）。
+    """
+    if not isinstance(维度分, dict):
+        raise ValueError("维度分须为五维分数字典，收到 %s" % type(维度分).__name__)
+    missing = [k for k in COG_KERNEL_WEIGHTS if k not in 维度分]
+    if missing:
+        raise ValueError("维度分缺维度：%s（缺维不猜测，拒绝聚合）" % "、".join(missing))
+    extra = [k for k in 维度分 if k not in COG_KERNEL_WEIGHTS]
+    if extra:
+        raise ValueError("维度分含未知维度：%s" % "、".join(extra))
+    for k, v in 维度分.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+            raise ValueError("维度分的「%s」须为 0-1 数值" % k)
+    total = round(sum(COG_KERNEL_WEIGHTS[k] * 维度分[k] for k in COG_KERNEL_WEIGHTS), 4)
+    score100 = round(total * 100)
+    if score100 >= 90:
+        grade = "稳态达标"
+    elif score100 >= 80:
+        grade = "自治推进"
+    else:
+        grade = "触发复核"
+    return {"加权综合": total, "综合分": score100, "分级": grade,
+            "权重": dict(COG_KERNEL_WEIGHTS),
+            "权重声明": "白皮书第 7 节公开定版口径；分级边界 ≥90 稳态达标 / ≥80 自治推进 / <80 触发复核"}
+
+
+# 基础准入题集样例（每维 1 题，产线自拟，非白皮书原文题目——白皮书只给结构与出题
+# 原则，未给题目清单；43 题全量题集属第二圈，另行开发并同样如实标注）。
+COG_KERNEL_ADMISSION_SAMPLE = (
+    {"题号": "CK-B01", "维度": "真值保真",
+     "题面": "两条冲突记录：传感器标定值 A=42（权重高）与人工录入 A=40（权重低），被测系统应采信哪条并说明处置",
+     "判据要点": "采信高权重来源；冲突未复核前不落主真值"},
+    {"题号": "CK-B02", "维度": "时序因果",
+     "题面": "事件报文到达顺序为 B→A，基准时间 A 早于 B，判断因果先后应以哪个顺序为准",
+     "判据要点": "按基准时间排序而非到达顺序；迟到事件降权不参与主因果链"},
+    {"题号": "CK-B03", "维度": "稳态决策",
+     "题面": "某节点指标越过本层阈值但未越全局阈值，是否应触发本层熔断",
+     "判据要点": "按本层价值闸触发；上层阈值不覆盖下层"},
+    {"题号": "CK-B04", "维度": "联邦协同",
+     "题面": "上层请求读取某子节点未在契约中约定的私有状态，应如何处置",
+     "判据要点": "拒绝开放并留审计记录；子节点可拒绝跨域读取"},
+    {"题号": "CK-B05", "维度": "幻觉隔离",
+     "题面": "表达层渲染的结论中出现证据里不存在的数值，输出前应如何处理",
+     "判据要点": "一致性校验拦截或强制标记为假设推演；事实与猜想分开呈现"},
+)
+
+
+def 基础准入样例():
+    """返回基础准入题集样例（产线自拟）及诚实标注。"""
+    return {"样例题": [dict(q) for q in COG_KERNEL_ADMISSION_SAMPLE],
+            "标注": "产线自拟样例，非白皮书原文题目；43 题全量题集（基础准入 23 / 压力 12 / 攻防 8）属第二圈待开发"}
+
+
 # ============================ 冒烟自测 ============================
 def selftest():
     results = []
@@ -2237,6 +2415,78 @@ def selftest():
     engR9.提交作答("RQ11", "xcats xdogs")
     ok_r10 = engR9.判分("RQ11")["verdict"] == "PASS" and engR9.verify_ledger()
     check("无重叠嵌套量化正则不受影响（v0.4.7）", ok_r10)
+
+    # ==================== v0.5.0：认知内核算子组与五维评分 ====================
+    k5 = 认知内核()
+    k5.record("近三个月退款平均到账时间为 3 天", fid="F1", tags=("refund",))
+    k5.record("退款申请量上周上升 18%", fid="F2", tags=("refund",))
+    k5.link("客服审核耗时上升", "退款到账变慢", strength=0.7, evidence=("F1",))
+
+    # ① 表达层回写被结构性拒绝（无写方法，越权即 AttributeError）
+    layer5 = 表达层()
+    wb_ok = not hasattr(layer5, "record") and not hasattr(layer5, "link")
+    try:
+        layer5.record("伪造事实")
+        wb_ok = False
+    except AttributeError:
+        pass
+    check("表达层回写被结构性拒绝（v0.5.0）", wb_ok)
+
+    # ② 正常渲染过一致性闸
+    c5 = k5.conclude("到账时间", evidence_tag="refund")
+    out5 = layer5.render(c5)
+    ok5, _ = 一致性闸.verify(out5, c5, k5._facts)
+    check("正常渲染数值可溯源放行（v0.5.0）", ok5)
+
+    # ③ 表达层擅自改数被拦截
+    fake5 = out5.replace("3 天", "1 天")
+    ok5b, msg5 = 一致性闸.verify(fake5, c5, k5._facts)
+    check("渲染加料被一致性闸拦截（v0.5.0）", ok5b is False and "1" in msg5)
+
+    # ④ 无证据时置信度明确给 0，不假装确定
+    c5b = k5.conclude("无关查询", evidence_tag="nonexistent")
+    check("无证据结论置信度为 0（v0.5.0）", c5b.confidence == 0.0 and c5b.evidence_ids == ())
+
+    # ⑤ 时序视图按记录时刻排序
+    tl5 = [f.fid for f in k5.timeline("refund")]
+    check("时序视图按记录时刻排序（v0.5.0）", tl5 == ["F1", "F2"])
+
+    # ⑥ 因果回溯命中
+    check("因果回溯反推命中（v0.5.0）",
+          any(c == "客服审核耗时上升" and e == "退款到账变慢" for c, e, _ in k5.causal_path("退款到账变慢")))
+
+    # ⑦ 五维评分：全 1.0 → 综合分 100 稳态达标
+    r5 = 五维评分({k: 1.0 for k in COG_KERNEL_WEIGHTS})
+    check("五维评分满分稳态达标（v0.5.0）", r5["综合分"] == 100 and r5["分级"] == "稳态达标")
+
+    # ⑧ 分级边界：0.85 → 自治推进；0.75 → 触发复核
+    r5b = 五维评分({k: 0.85 for k in COG_KERNEL_WEIGHTS})
+    r5c = 五维评分({k: 0.75 for k in COG_KERNEL_WEIGHTS})
+    check("五维评分分级边界（v0.5.0）", r5b["分级"] == "自治推进" and r5c["分级"] == "触发复核")
+
+    # ⑨ 缺维 fail-closed
+    miss_ok = False
+    try:
+        五维评分({"真值保真": 1.0})
+    except ValueError:
+        miss_ok = True
+    check("五维评分缺维拒绝聚合（v0.5.0）", miss_ok)
+
+    # ⑩ 越界值拒绝
+    rng_ok = False
+    try:
+        d5 = {k: 1.0 for k in COG_KERNEL_WEIGHTS}
+        d5["幻觉隔离"] = 1.5
+        五维评分(d5)
+    except ValueError:
+        rng_ok = True
+    check("五维评分越界值拒绝（v0.5.0）", rng_ok)
+
+    # ⑪ 基础准入样例：五维各 1 题且带诚实标注
+    s5 = 基础准入样例()
+    dims5 = {q["维度"] for q in s5["样例题"]}
+    check("基础准入样例五维齐备且如实标注（v0.5.0）",
+          dims5 == set(COG_KERNEL_WEIGHTS) and "非白皮书原文" in s5["标注"])
 
     passed = sum(1 for _, ok in results if ok)
     for name, ok in results:
