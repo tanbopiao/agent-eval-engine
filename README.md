@@ -2,6 +2,8 @@
 
 # 评测引擎 · Verifiable Eval Engine
 
+[中文](README.md) | English
+
 > **Verifiable Eval Engine** — a single-file evaluation engine for AI agents: deterministic-first grading, hash-chained ledgers, and judge/subject separation. Pure Python stdlib, zero dependencies.
 
 [![MCP server](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine)
