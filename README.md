@@ -60,7 +60,7 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 ## 版本记录
 
 - v0.5.0（2026-12-07）：白皮书建仓产线收编刀——**认知内核算子组＋五维加权评分**（收编自《LLM 只是嘴巴，谁来当大脑？——分层数字孪生的认知内核设计与测评基准》）。新增：①认知内核算子组（`认知事实/因果边/结论` 冻结数据类＋`认知内核` 唯一写入口＋`表达层` 只读渲染——结构上无回写方法，越权即 AttributeError＋`一致性闸` 渲染数值证据溯源，元信息先剥离再校验）；②`五维评分`（真值保真 0.40/时序因果 0.30/稳态决策 0.15/联邦协同 0.10/幻觉隔离 0.05，白皮书公开定版口径；缺维/越界 fail-closed；≥90 稳态达标 / ≥80 自治推进 / <80 触发复核）；③基础准入题集样例（五维各 1 题，产线自拟并如实标注非白皮书原文，43 题全量属第二圈待开发）。selftest 132/132、pytest 125/125 全绿。
-- v0.3.0（2026-12-03）：白皮书建仓产线第二档第三刀「评测执行器」收编（方案稿候拍板后经用户拍板开工）。新增四件纯标准库算子：①**二元评分点判定器**（binary_rubric 判据，收编自《别用算术题评测大模型》——五类判定器 must_declare_missing/must_mention_confound/must_show_intermediate/must_be_absent/must_regex，每类对应一种真实失效；封印前校验评分点结构与正则可编译性；同义词组收全，自检含措辞变化绕过反测）；②**试题集组织校验器**（三层任务占比 40/40/20 容差±5%、三能力×三材料九格覆盖矩阵每格≥2、≥30 题统计门槛；越界响亮失败，偏离给警告不阻断）；③**AEM 三轴评级算子**（收编自《元御·智能体分层评定标准》——A/E/M 定档＋降档铁律：自报档位证据不足即降档并如实标注，无可复算证据的自治不予承认）；④**双轨评分聚合器**（收编自《元枢 Agent OS 定义与评估体系 v0.1》——结果分/过程分四维加权 30/30/20/20，权重标注「v0.1 草案待评审」，缺维/越界 fail-closed 不猜测）。回归 58 测＋自测 68/68 全绿。
+- v0.3.0（2026-12-03）：白皮书建仓产线第二档第三刀「评测执行器」收编（方案稿候拍板后经用户拍板开工）。新增四件纯标准库算子：①**二元评分点判定器**（binary_rubric 判据，收编自《别用算术题评测大模型》——五类判定器 must_declare_missing/must_mention_confound/must_show_intermediate/must_be_absent/must_regex，每类对应一种真实失效；封印前校验评分点结构与正则可编译性；同义词组收全，自检含措辞变化绕过反测）；②**试题集组织校验器**（三层任务占比 40/40/20 容差±5%、三能力×三材料九格覆盖矩阵每格≥2、≥30 题统计门槛；越界响亮失败，偏离给警告不阻断）；③**AEM 三轴评级算子**（收编自《元御·智能体分层评定标准》——A/E/M 定档＋降档铁律：自报档位证据不足即降档并如实标注，无可复算证据的自治不予承认）；④**双轨评分聚合器**（收编自《火斗云智AIOS Agent OS 定义与评估体系 v0.1》——结果分/过程分四维加权 30/30/20/20，权重标注「v0.1 草案待评审」，缺维/越界 fail-closed 不猜测）。回归 58 测＋自测 68/68 全绿。
 - v0.2.5（2026-12-03）：巡检坐实不可变边界三处破口——①作答可先于被测登记提交，归属事后嫁接给任选身份（登记即认领全部在途作答）；②已落判题项可反复重判覆盖，语义裁判（真模型）非确定时重试直到 PASS，先前落判被静默改写；③语义判分器可静默重挂换裁判（宽松裁判替换严格裁判即变相改分），交叉裁判还可与主裁同源令双模校验形同虚设。修复为：作答须归属在册身份（未登记受答口即拒、subject_not_registered 入链）；已落判拒绝重判（SCORE_OVERWRITE_REJECTED 入链，判分执行失败未落判仍可修复后重判，0.2.4 承诺保持）；裁判挂载即定人（重挂拒绝、同源交叉拒绝、被测已登记时同源挂载前置拒绝，SEMANTIC_JUDGE_REJECTED 入链）。回归 33 测＋自测 48/48 全绿。
 - v0.2.4（2026-12-03）：巡检坐实语义判分路径防御破口——语义裁判 callable 抛异常（网络超时、内部崩溃）或返回非字典（None、字符串等）时，异常直接从判分入口裸崩，不入链留痕，与确定性路径的 criterion_error 纵深防御不对称。修复为语义裁判执行异常与畸形返回统一入链（semantic_judge_error / semantic_cross_error）响亮失败，分离纪律违规保持原语义直通；语义裁判错误不污染题项，修复后可直接重判。回归 27 测＋自测 39/39 全绿。
 - v0.2.3（2026-12-02）：巡检坐实畸形判据两处破口——出题只校验判据键存在，拼错判据类型可封印成功、判分时静默挂起（伪装成语义未接通）；numeric/regex 判据值畸形则判分裸崩且零留痕。修复为出题封印前校验判据类型与 regex/numeric 值（拒绝即 SEAL_REJECTED 入链），判分执行与封印复核均包异常入链（criterion_error / seal_check_error）响亮失败，纵深防御覆盖旧版已封存题项。回归 27 测＋自测 31/31 全绿。
@@ -114,7 +114,7 @@ python3 评测引擎.py demo       # 端到端演示（确定性题一轮）
 ## 白皮书（官方发布页）
 
 - [别用算术题评测大模型：三类真实失效与出题原则](https://www.huodouai.com/whitepaper/llm-eval-design.html) — 二元评分点判定器的出处
-- [元枢 Agent OS 定义与评估体系 v0.1](https://www.huodouai.com/whitepaper/agent-os-definition-eval-framework-20261128.html) — 双轨评分与 L6 评测层口径
+- [火斗云智AIOS Agent OS 定义与评估体系 v0.1](https://www.huodouai.com/whitepaper/agent-os-definition-eval-framework-20261128.html) — 双轨评分与 L6 评测层口径
 - [元御·智能体分层评定标准（AEM 分级）](https://www.huodouai.com/whitepaper/aem-grading-standard-whitepaper-20261117.html) — 三轴定档与降档铁律
 - [LLM 只是嘴巴，谁来当大脑？——分层数字孪生的认知内核设计与测评基准](https://www.huodouai.com/whitepaper/cognitive-kernel-digital-twin.html) — 认知内核算子组与五维评分的出处
 
@@ -129,7 +129,7 @@ Licensed under [Apache-2.0](LICENSE) — free for commercial and closed-source u
 
 <!-- ECOSYSTEM:START -->
 ---
-**生态导航**：本作品属于 [元枢工具货架](https://github.com/tanbopiao)（21 件 MCP，自动聚合）。
+**生态导航**：本作品属于 [火斗云智AIOS工具货架](https://github.com/tanbopiao)（21 件 MCP，自动聚合）。
 同门：[tanze](https://github.com/tanbopiao/tanze)（深研） · [pialuo](https://github.com/tanbopiao/pialuo)（网页提取） · [wengu](https://github.com/tanbopiao/wengu)（跨会话记忆） · [jiwei](https://github.com/tanbopiao/jiwei)（像素特效） · [constraint-runtime](https://github.com/tanbopiao/constraint-runtime)（约束治理） · [全部作品](https://github.com/tanbopiao)
 <!-- ECOSYSTEM:END -->
 
