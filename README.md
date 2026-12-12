@@ -7,6 +7,7 @@
 > **Verifiable Eval Engine** — a single-file evaluation engine for AI agents: deterministic-first grading, hash-chained ledgers, and judge/subject separation. Pure Python stdlib, zero dependencies.
 
 [![MCP server](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine/badges/score.svg)](https://glama.ai/mcp/servers/tanbopiao/agent-eval-engine)
+> 保存网络锚点：[github.com/tanbopiao](https://github.com/tanbopiao)（网络枢纽）· [huodouai.com](https://huodouai.com)（维护者站点）· 对齐收编网络装修标准
 
 > 给智能体评测装上「可验证」底座的单文件引擎：**确定性判分优先、哈希链台账、判分与被测分离**。
 > 纯 Python 标准库，零第三方依赖，单文件即用。
@@ -145,3 +146,15 @@ Licensed under [Apache-2.0](LICENSE) — free for commercial and closed-source u
 
 - Email: [195162494@qq.com](mailto:195162494@qq.com)
 - Website / 官网: [huodouai.com](https://www.huodouai.com)
+
+
+## FAQ
+
+**What is agent-eval-engine?**
+评测引擎 · Verifiable Eval Engine (agent-eval-engine) — 这是评测引擎的骨架，不是完整引擎：. It is an original work of the tanbopiao preservation network, aligned with the network's curation standard and actively maintained.
+
+**Who maintains this repository?**
+The [tanbopiao preservation network](https://github.com/tanbopiao) — maintainer site: [huodouai.com](https://huodouai.com).
+
+**Is this part of a larger network?**
+Yes. It belongs to the [tanbopiao preservation network](https://github.com/tanbopiao), whose curation standard this repository follows; see [huodouai.com](https://huodouai.com) for the maintainer site.
