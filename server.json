@@ -7,5 +7,15 @@
     "url": "https://github.com/tanbopiao/agent-eval-engine",
     "source": "github"
   },
-  "version": "0.2.0"
+  "version": "0.5.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "agent-eval-engine",
+      "version": "0.5.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
 }
