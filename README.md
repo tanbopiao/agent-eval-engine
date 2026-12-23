@@ -16,6 +16,16 @@
 [![Python](https://img.shields.io/badge/Python-3.7%2B-blue.svg)](https://www.python.org/)
 [![Agent Eval Engine MCP server](https://mcprush.com/badge/agent-eval-engine-mcp/card.svg)](https://mcprush.com/to/agent-eval-engine-mcp?ref=badge)
 
+## Agent 一键接入
+
+```bash
+pip install agent-eval-engine
+claude mcp add agent-eval-engine -- python3 -m mcp_server
+```
+
+- 自装手册：[docs/agent-setup.md](docs/agent-setup.md)
+- 技能卡：[SKILL.md](SKILL.md)
+
 ## 诚实定位
 
 这是评测引擎的**骨架**，不是完整引擎：
